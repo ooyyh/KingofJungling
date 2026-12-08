@@ -419,6 +419,144 @@ def logs(limit: int = 200, level: str | None = None, stage: str | None = None,
     return db.query(sql, params)
 
 
+@app.get("/api/agent/config")
+def agent_config_get(_=Depends(auth)):
+    ac = cfg.get("agent") or {}
+    key = ac.get("api_key") or ""
+    return {
+        "enabled": bool(ac.get("enabled", True)),
+        "upstream": ac.get("upstream") or "",
+        "model": ac.get("model") or "",
+        "protocol": ac.get("protocol") or "openai",
+        "api_key": (key[:4] + "***" + key[-3:]) if len(key) > 8 else key,
+        "has_key": bool(key),
+        "max_tokens": int(ac.get("max_tokens") or 2048),
+        "temperature": float(ac.get("temperature", 0.1)),
+        "max_steps": int(ac.get("max_steps") or 8),
+    }
+
+
+class AgentConfigBody(BaseModel):
+    enabled: bool | None = None
+    upstream: str | None = None
+    model: str | None = None
+    protocol: str | None = None
+    api_key: str | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
+    max_steps: int | None = None
+
+
+@app.post("/api/agent/config")
+def agent_config_set(body: AgentConfigBody, _=Depends(auth)):
+    patch: dict[str, Any] = {}
+    for f in ("enabled", "upstream", "model", "protocol", "max_tokens",
+              "temperature", "max_steps"):
+        v = getattr(body, f)
+        if v is not None:
+            patch[f"agent.{f}"] = v
+    # api_key 单独处理：空字符串或含 *** 视为不修改
+    if body.api_key is not None:
+        k = body.api_key.strip()
+        if k and "***" not in k:
+            patch["agent.api_key"] = k
+        elif k == "":
+            patch["agent.api_key"] = ""
+    if not patch:
+        return {"ok": True, "changed": 0}
+    for k, v in patch.items():
+        cfgmod.set_(cfg, k, v)
+    cfgmod.save(cfg)
+    _reload_cfg()
+    return {"ok": True, "changed": len(patch), "keys": list(patch.keys())}
+
+
+@app.get("/api/agent/models")
+def agent_models(upstream: str = "", api_key: str = "", protocol: str = "",
+                 _=Depends(auth)):
+    """从指定 upstream 拉模型列表，供 UI 下拉选择。"""
+    import requests as _rq
+    ac = cfg.get("agent") or {}
+    up = (upstream or ac.get("upstream") or "").rstrip("/")
+    key = api_key or ""
+    if not key or "***" in key:
+        key = ac.get("api_key") or ""
+    proto = protocol or ac.get("protocol") or "openai"
+    if not up:
+        return {"ok": False, "error": "未填 upstream"}
+
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+
+    try:
+        if proto == "ollama":
+            r = _rq.get(up + "/api/tags", timeout=25, headers=headers)
+            if r.status_code != 200:
+                return {"ok": False, "error": f"{r.status_code}: {(r.text or '')[:200]}"}
+            d = r.json()
+            models = [m.get("name") for m in (d.get("models") or [])
+                      if isinstance(m, dict) and m.get("name")]
+            return {"ok": True, "protocol": "ollama", "models": models}
+        # openai
+        base = up if up.endswith("/v1") else up + "/v1"
+        r = _rq.get(base + "/models", timeout=25, headers=headers)
+        if r.status_code != 200:
+            return {"ok": False, "error": f"{r.status_code}: {(r.text or '')[:200]}"}
+        d = r.json()
+        models = [m.get("id") for m in (d.get("data") or [])
+                  if isinstance(m, dict) and m.get("id")]
+        return {"ok": True, "protocol": "openai", "models": models}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
+class AgentTestBody(BaseModel):
+    upstream: str = ""
+    model: str = ""
+    protocol: str = ""
+    api_key: str = ""
+
+
+@app.post("/api/agent/test")
+def agent_test(body: AgentTestBody, _=Depends(auth)):
+    """用给定配置发一次最小请求，验证连通 + 是否会输出工具块。"""
+    from . import agent as ag
+    ac = dict(cfg.get("agent") or {})
+    if body.upstream:
+        ac["upstream"] = body.upstream
+    if body.model:
+        ac["model"] = body.model
+    if body.protocol:
+        ac["protocol"] = body.protocol
+    if body.api_key and "***" not in body.api_key:
+        ac["api_key"] = body.api_key
+    tmp = {"agent": ac}
+
+    probe = (
+        "你有工具 get_stats(无参数)。想调用时输出：\n"
+        '```tool\n{"name": "get_stats", "args": {}}\n```\n'
+        "现在查一下统计。只输出 tool 块。"
+    )
+    t0 = time.time()
+    r = ag._call_llm(tmp, [{"role": "user", "content": probe}], timeout=120)
+    ms = int((time.time() - t0) * 1000)
+    if not r.get("ok"):
+        return {"ok": False, "ms": ms, "error": r.get("error")}
+
+    content = r.get("content") or ""
+    blocks = ag.parse_tool_blocks(content)
+    supports_tools = any(b.get("name") for b in blocks)
+    return {
+        "ok": True, "ms": ms,
+        "supports_tools": supports_tools,
+        "reply": content[:600],
+        "parsed_tools": blocks,
+        "verdict": "可以用作 Agent 大脑" if supports_tools
+                   else "能连通，但不会输出工具块（不适合当 Agent）",
+    }
+
+
 # ---------------- AI 管理 Agent ----------------
 _agent_tools_ready = False
 

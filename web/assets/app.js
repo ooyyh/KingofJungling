@@ -234,7 +234,10 @@ async function renderAgent(root) {
           <h3 class="card-title" style="font-size:15px">打野大王</h3>
           <p class="card-desc" style="font-size:12px">AI 管理员 · ${tools.items.length} 个工具 · 文本工具协议</p>
         </div>
-        <button class="btn btn-sm btn-ghost" id="agToolsBtn">工具</button>
+        <div class="row" style="align-items:center;gap:8px">
+          <button class="btn btn-sm btn-ghost" id="agToolsBtn">工具</button>
+          <button class="btn btn-sm" id="agCfgBtn">模型设置</button>
+        </div>
       </div>
 
       <div id="agMsgs" style="flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:14px"></div>
@@ -354,6 +357,7 @@ async function renderAgent(root) {
     } catch (e) { toast(e.message, 'err'); }
   };
 
+  document.getElementById('agCfgBtn').onclick = () => agOpenConfig();
   document.getElementById('agToolsBtn').onclick = () => {
     const mask = document.createElement('div');
     mask.className = 'drawer-mask';
@@ -463,6 +467,164 @@ async function renderAgent(root) {
     msgsEl.innerHTML = '';
     addMsg('assistant', '我是打野大王，这台平台的管理员。\n\n可以直接让我：\n· 跑一轮扫描\n· 改 FOFA 查询\n· 给新端点起反代\n· 加指纹规则\n· 写注册配方\n· 发 QQ 通知\n\n要干什么？');
   }
+}
+
+// ---------------- Agent 模型设置 ----------------
+async function agOpenConfig() {
+  let c;
+  try { c = await API.get('/api/agent/config'); } catch (e) { toast(e.message, 'err'); return; }
+
+  const mask = document.createElement('div');
+  mask.className = 'drawer-mask';
+  const drawer = document.createElement('div');
+  drawer.className = 'drawer';
+  drawer.style.width = 'min(680px, 96vw)';
+  const close = () => { mask.remove(); drawer.remove(); };
+  mask.onclick = close;
+
+  drawer.innerHTML = `
+    <div class="card-head">
+      <div><h3 class="card-title">Agent 模型设置</h3>
+      <p class="card-desc">AI 管理员用哪个模型当大脑。可以指向反代实例，也可以指向外部 API。</p></div>
+      <button class="btn btn-sm btn-ghost" id="acClose">✕</button>
+    </div>
+
+    <div class="field">
+      <label>启用 Agent</label>
+      <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+        <input type="checkbox" id="acEnabled" ${c.enabled ? 'checked' : ''}> 开启
+      </label>
+    </div>
+
+    <div class="field">
+      <label>协议</label>
+      <select id="acProtocol">
+        <option value="openai" ${c.protocol === 'openai' ? 'selected' : ''}>OpenAI 兼容（/v1/chat/completions）</option>
+        <option value="ollama" ${c.protocol === 'ollama' ? 'selected' : ''}>Ollama（/api/chat）</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label>Upstream 地址</label>
+      <input type="text" id="acUpstream" value="${esc(c.upstream)}"
+        placeholder="http://127.0.0.1:2301/v1">
+      <p class="hint">OpenAI 协议填到 <code>/v1</code>；Ollama 填到根，如 <code>http://127.0.0.1:2301</code></p>
+    </div>
+
+    <div class="field">
+      <label>API Key</label>
+      <input type="password" id="acKey" value="${esc(c.api_key)}"
+        placeholder="${c.has_key ? '已设置，留空不改' : 'sk-... 或实例的 admin key'}">
+      <p class="hint">留空表示不修改。反代实例的 key 就是 <code>727828mkW!</code></p>
+    </div>
+
+    <div class="field">
+      <label>模型</label>
+      <div class="row" style="gap:8px">
+        <select id="acModelSel" style="flex:1">
+          <option value="">— 先拉取模型列表 —</option>
+        </select>
+        <button class="btn btn-sm" id="acFetch">拉取</button>
+      </div>
+      <input type="text" id="acModel" value="${esc(c.model)}" placeholder="也可直接手填，如 qwen2.5:14b"
+        style="margin-top:8px">
+    </div>
+
+    <div class="grid grid-3">
+      <div class="field"><label>max_tokens</label>
+        <input type="number" id="acMax" value="${c.max_tokens}"></div>
+      <div class="field"><label>temperature</label>
+        <input type="number" id="acTemp" step="0.1" min="0" max="2" value="${c.temperature}"></div>
+      <div class="field"><label>max_steps</label>
+        <input type="number" id="acSteps" value="${c.max_steps}"></div>
+    </div>
+
+    <div class="row" style="margin-top:8px">
+      <button class="btn btn-primary btn-sm" id="acSave">保存</button>
+      <button class="btn btn-sm" id="acTest">测试连通 + 工具能力</button>
+      <span id="acMsg" class="hint"></span>
+    </div>
+
+    <div id="acTestOut" style="margin-top:14px"></div>`;
+
+  document.body.appendChild(mask);
+  document.body.appendChild(drawer);
+  document.getElementById('acClose').onclick = close;
+
+  const val = (id) => document.getElementById(id).value.trim();
+
+  document.getElementById('acFetch').onclick = async () => {
+    const out = document.getElementById('acMsg');
+    out.innerHTML = '<span class="spinner"></span> 拉取中…';
+    try {
+      const r = await API.get('/api/agent/models?' + new URLSearchParams({
+        upstream: val('acUpstream'),
+        api_key: val('acKey'),
+        protocol: document.getElementById('acProtocol').value,
+      }).toString());
+      if (!r.ok) { out.innerHTML = badge(r.error, 'badge-err'); return; }
+      const sel = document.getElementById('acModelSel');
+      sel.innerHTML = r.models.map(m =>
+        `<option value="${esc(m)}" ${m === c.model ? 'selected' : ''}>${esc(m)}</option>`).join('');
+      sel.onchange = () => { document.getElementById('acModel').value = sel.value; };
+      out.innerHTML = badge(`拉到 ${r.models.length} 个模型`, 'badge-ok');
+    } catch (e) { out.innerHTML = badge(e.message, 'badge-err'); }
+  };
+
+  document.getElementById('acTest').onclick = async () => {
+    const out = document.getElementById('acTestOut');
+    const msg = document.getElementById('acMsg');
+    msg.innerHTML = '<span class="spinner"></span> 测试中（最长 2 分钟）…';
+    out.innerHTML = '';
+    try {
+      const r = await API.post('/api/agent/test', {
+        upstream: val('acUpstream'),
+        model: val('acModel'),
+        protocol: document.getElementById('acProtocol').value,
+        api_key: val('acKey'),
+      });
+      if (!r.ok) {
+        msg.innerHTML = '';
+        out.innerHTML = `<div class="card" style="border-left:3px solid var(--err)">
+          <b>连接失败</b><div class="hint">${esc(r.error)}</div></div>`;
+        return;
+      }
+      msg.innerHTML = '';
+      const good = r.supports_tools;
+      out.innerHTML = `
+        <div class="card" style="border-left:3px solid ${good ? 'var(--ok)' : 'var(--warn)'}">
+          <div class="row" style="margin-bottom:8px">
+            ${badge(r.ms + 'ms', 'badge-accent')}
+            ${badge(good ? '支持工具协议' : '不支持工具协议', good ? 'badge-ok' : 'badge-warn')}
+          </div>
+          <div style="font-size:13px;margin-bottom:8px"><b>${esc(r.verdict)}</b></div>
+          <div class="hint" style="margin-bottom:6px">模型回复：</div>
+          <pre class="log" style="max-height:160px;white-space:pre-wrap;font-size:11.5px">${esc(r.reply)}</pre>
+          ${(r.parsed_tools || []).length ? `
+            <div class="hint" style="margin-top:8px">解析到的工具调用：</div>
+            <pre class="log" style="white-space:pre-wrap;font-size:11.5px">${esc(JSON.stringify(r.parsed_tools, null, 2))}</pre>` : ''}
+        </div>`;
+    } catch (e) { msg.innerHTML = ''; out.innerHTML = badge(e.message, 'badge-err'); }
+  };
+
+  document.getElementById('acSave').onclick = async () => {
+    try {
+      const body = {
+        enabled: document.getElementById('acEnabled').checked,
+        upstream: val('acUpstream'),
+        model: val('acModel'),
+        protocol: document.getElementById('acProtocol').value,
+        max_tokens: parseInt(document.getElementById('acMax').value, 10) || 2048,
+        temperature: parseFloat(document.getElementById('acTemp').value) || 0.1,
+        max_steps: parseInt(document.getElementById('acSteps').value, 10) || 8,
+      };
+      const k = document.getElementById('acKey').value;
+      if (k && k.indexOf('***') < 0) body.api_key = k;
+      await API.post('/api/agent/config', body);
+      document.getElementById('acMsg').innerHTML = badge('已保存并热重载', 'badge-ok');
+      toast('模型设置已保存', 'ok');
+    } catch (e) { document.getElementById('acMsg').innerHTML = badge(e.message, 'badge-err'); }
+  };
 }
 
 // ---------------- 采集 ----------------
