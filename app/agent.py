@@ -247,7 +247,7 @@ def parse_tool_blocks(text: str) -> list[dict]:
 # LLM 调用
 # ============================================================
 def _call_llm(cfg: dict, messages: list[dict], timeout: int = 180) -> dict:
-    """调用配置里的模型。支持 openai / ollama 协议。"""
+    """调用配置里的模型。支持 openai / ollama / responses 协议。"""
     ac = cfg.get("agent") or {}
     upstream = (ac.get("upstream") or "").rstrip("/")
     model = ac.get("model") or ""
@@ -263,16 +263,6 @@ def _call_llm(cfg: dict, messages: list[dict], timeout: int = 180) -> dict:
 
     try:
         if protocol == "ollama":
-            # 把 messages 压成 prompt
-            parts = []
-            for m in messages:
-                role = m.get("role")
-                if role == "system":
-                    parts.append(m.get("content", ""))
-                elif role == "user":
-                    parts.append(f"\n[USER]\n{m.get('content','')}")
-                else:
-                    parts.append(f"\n[ASSISTANT]\n{m.get('content','')}")
             url = upstream + "/api/chat"
             r = requests.post(url, timeout=timeout, headers=headers, json={
                 "model": model,
@@ -288,6 +278,44 @@ def _call_llm(cfg: dict, messages: list[dict], timeout: int = 180) -> dict:
             return {"ok": True, "content": str(content),
                     "usage": {"prompt": d.get("prompt_eval_count"),
                               "completion": d.get("eval_count")}}
+
+        if protocol == "responses":
+            # OpenAI Responses API（hub.oaifree.com 用这个，chat/completions 被客户端检测拦）
+            base = upstream.rstrip("/")
+            url = base + "/responses" if base.endswith("/v1") else base + "/v1/responses"
+            inp = []
+            for m in messages:
+                role = m.get("role")
+                if role == "system":
+                    inp.append({"role": "system",
+                                "content": [{"type": "input_text",
+                                             "text": m.get("content") or ""}]})
+                elif role == "user":
+                    inp.append({"role": "user",
+                                "content": [{"type": "input_text",
+                                             "text": m.get("content") or ""}]})
+                else:
+                    inp.append({"role": "assistant",
+                                "content": [{"type": "output_text",
+                                             "text": m.get("content") or ""}]})
+            r = requests.post(url, timeout=timeout, headers=headers, json={
+                "model": model,
+                "input": inp,
+                "max_output_tokens": int(ac.get("max_tokens", 2048)),
+            })
+            if r.status_code != 200:
+                return {"ok": False, "error": f"{r.status_code}: {(r.text or '')[:300]}"}
+            d = r.json()
+            content = ""
+            for item in (d.get("output") or []):
+                if isinstance(item, dict) and item.get("type") == "message":
+                    for c in (item.get("content") or []):
+                        if isinstance(c, dict) and c.get("type") in ("output_text", "text"):
+                            content += (c.get("text") or "")
+            u = d.get("usage") or {}
+            return {"ok": True, "content": content,
+                    "usage": {"prompt": u.get("input_tokens"),
+                              "completion": u.get("output_tokens")}}
 
         # openai
         base = upstream

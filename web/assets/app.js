@@ -500,6 +500,7 @@ async function agOpenConfig() {
       <label>协议</label>
       <select id="acProtocol">
         <option value="openai" ${c.protocol === 'openai' ? 'selected' : ''}>OpenAI 兼容（/v1/chat/completions）</option>
+        <option value="responses" ${c.protocol === 'responses' ? 'selected' : ''}>Responses API（/v1/responses）</option>
         <option value="ollama" ${c.protocol === 'ollama' ? 'selected' : ''}>Ollama（/api/chat）</option>
       </select>
     </div>
@@ -508,7 +509,7 @@ async function agOpenConfig() {
       <label>Upstream 地址</label>
       <input type="text" id="acUpstream" value="${esc(c.upstream)}"
         placeholder="http://127.0.0.1:2301/v1">
-      <p class="hint">OpenAI 协议填到 <code>/v1</code>；Ollama 填到根，如 <code>http://127.0.0.1:2301</code></p>
+      <p class="hint">OpenAI/Responses 协议填到 <code>/v1</code>；Ollama 填到根，如 <code>http://127.0.0.1:2301</code>。hub.oaifree.com 这类站要用 Responses 协议。</p>
     </div>
 
     <div class="field">

@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import requests
+
 from . import agent
 from .agent import tool
 
@@ -437,11 +439,20 @@ def register(ctx: dict) -> None:
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
-    @tool("gateway_status", "聚合网关状态（单入口路由 + 上游健康）", {}, readonly=True)
-    def _gateway_status():
+    @tool("gateway_status", "聚合网关状态（单入口路由 + 上游健康 + 逐上游明细）",
+          {"upstreams": "可选 true，返回逐上游 name/type/score/model_count 明细"},
+          readonly=True)
+    def _gateway_status(upstreams: bool = False):
         try:
             r = requests.get("http://127.0.0.1:2399/health", timeout=8)
-            return {"ok": True, "gateway": r.json()}
+            out = {"ok": True, "gateway": r.json()}
+            if upstreams:
+                r2 = requests.get("http://127.0.0.1:2399/admin/upstreams",
+                                  headers={"Authorization": "Bearer " +
+                                           (get_cfg().get("gateway") or {}).get("api_key", "727828mkW!")},
+                                  timeout=8)
+                out["upstream_list"] = r2.json().get("items") or []
+            return out
         except Exception as e:
             return {"ok": False, "error": f"网关未运行: {type(e).__name__}"}
 
