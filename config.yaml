@@ -78,22 +78,15 @@ collectors:
     page_size: 10000            # 单次拉满（MCP 按次计费，一次最多 1 万条）
     max_pages: 1                # 永远只查 1 页——第 2 页 = 再花 1 次额度，亏本
     queries:
-      # --- 自动注册目标（核心诉求：邮箱码注册送额度）---
-      - 'body="/api/auth/register/code" && status_code="200"'
-      - 'body="api/auth/register" && body="api/api-keys" && status_code="200"'
-      - 'title="CiYuanX" || body="词元"'
-      # --- 注册送额度平台 ---
-      - 'body="free trial" && body="api key" && status_code="200"'
-      - 'body="sign up" && body="free credits" && status_code="200"'
-      - 'body="302.ai" || body="api2d" || body="ohmygpt" || body="burn.hair"'
+      # --- 独有职责：基础组只留专项组不覆盖的 ---
+      # 注册类已由 reg_scan 负责（email-code/one-api/new-api/aistudio2api/trial）
+      # 免鉴权引擎已由 ia_scan 负责（ollama/sglang/vllm 等）
+      # 本组只留：聚合市场 + 应用平台 + 中转特征
       - 'body="openrouter" || body="siliconflow" || body="aihubmix"'
-      # --- 无鉴权端点 ---
-      - 'body="Ollama is running" && status_code="200"'
-      - 'body="/api/tags" && body="/api/generate" && status_code="200"'
-      - 'body="OmniRoute" && body="AI Gateway"'
-      # --- 自建面板 ---
-      - 'body="one-api" || body="new-api"'
       - 'body="dify" || body="fastgpt"'
+      - 'body="lobe-chat" || body="librechat"'
+      - 'body="OmniRoute" && body="AI Gateway"'
+      - 'title="CiYuanX" || body="词元"'
   fofa:
     enabled: false              # MCP 够用就关直连省额度
     queries:
@@ -160,6 +153,12 @@ qq_agent:
   max_concurrent: 2
   # QQ 里发这些 = 快捷命令
   # /status 状态   /reset 开新会话   其他文本直接进 Agent
+
+# ===== 注册目标专项扫（送免费试用的站，每指纹每天拉 1 万条最新）=====
+reg_scan:
+  enabled: true
+  size: 10000               # 每条指纹单次拉满
+  concurrency: 32
 
 # ===== IA 指纹日扫（sglang/vllm/llamacpp 等，测活+鉴权+上下文+测速）=====
 ia_scan:

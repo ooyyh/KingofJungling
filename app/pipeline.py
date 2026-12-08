@@ -69,6 +69,17 @@ class Pipeline:
                      f"测速 {res.get('with_speed', 0)} · "
                      f"上下文 {res.get('ctx_tested', 0)}", "info", stage)
 
+        # 注册目标专项扫（送试用站，每指纹拉 1 万）
+        rsc = self.cfg.get("reg_scan") or {}
+        if rsc.get("enabled"):
+            from .reg_scan import run_reg_scan
+            res = run_reg_scan(self.cfg, self.db,
+                               on_log=lambda m: self.log(m, "info", stage))
+            self.stats["reg_scan"] = res
+            self.log(f"注册目标扫: {res.get('targets', 0)} 目标 · "
+                     f"探到注册API {res.get('reg_api_found', 0)} · "
+                     f"新增 {res.get('new_targets', 0)}", "info", stage)
+
         # FOFA 直连
         fc = c.get("fofa") or {}
         if fc.get("enabled") and fc.get("queries"):

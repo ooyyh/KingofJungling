@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/134.0.0.0 Safari/537.36"}
 
 # ---- IA 同款引擎指纹（FOFA 查询语法）----
+# 注: one-api/new-api 面板已由 reg_scan 负责（找注册送额度），这里只找无鉴权引擎
 IA_ENGINE_QUERIES = [
     # 推理引擎（IA 数据里验证过的类型）
     ('body="SGLang" && status_code="200"', "sglang"),
@@ -49,10 +50,8 @@ IA_ENGINE_QUERIES = [
     # API 面（直接找暴露的模型列表）
     ('body="/v1/models" && body="object" && body="list" && status_code="200"', "openai-compat"),
     ('body="/api/tags" && status_code="200"', "ollama"),
-    # 中继
+    # 中继（免鉴权层）
     ('body="aistudio2api" && status_code="200"', "aistudio2api"),
-    ('body="one-api" && status_code="200"', "one-api"),
-    ('body="new-api" && status_code="200"', "new-api"),
 ]
 
 
