@@ -64,6 +64,7 @@ function badge(text, kind) {
 // ---------------- 路由 ----------------
 const PAGES = {
   dashboard: { title: '仪表盘', render: renderDashboard },
+  agent:     { title: 'AI 管理', render: renderAgent },
   collect:   { title: '采集', render: renderCollect },
   rules:     { title: '指纹规则', render: renderRules },
   kb:        { title: '知识库', render: renderKb },
@@ -189,6 +190,279 @@ async function renderDashboard(root) {
         </tbody></table>` : `<div class="empty"><div class="empty-title">暂无数据</div></div>`}
     </div>
   </div>`;
+}
+
+// ---------------- AI 管理 Agent ----------------
+let agentState = { sid: null, busy: false, showTools: true };
+
+async function renderAgent(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let sessions, tools;
+  try {
+    [sessions, tools] = await Promise.all([
+      API.get('/api/agent/sessions'),
+      API.get('/api/agent/tools'),
+    ]);
+  } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+
+  const items = sessions.items || [];
+
+  root.innerHTML = `
+  <div class="grid" style="grid-template-columns:250px minmax(0,1fr);align-items:start;height:calc(100vh - 130px)">
+    <div class="card" style="height:100%;display:flex;flex-direction:column;overflow:hidden">
+      <div class="card-head" style="margin-bottom:10px">
+        <h3 class="card-title" style="font-size:15px">会话</h3>
+        <button class="btn btn-sm btn-primary" id="agNew">+ 新</button>
+      </div>
+      <div style="overflow:auto;flex:1" id="agList">
+        ${items.length ? items.map(s => `
+          <button class="nav-item ${s.id === agentState.sid ? 'active' : ''}"
+            data-sid="${esc(s.id)}" style="display:block;padding:8px 10px">
+            <div style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.title || '未命名')}</div>
+            <div class="hint" style="font-size:11px">${esc((s.updated || '').slice(5, 16))} · ${s.msgs} 条</div>
+          </button>`).join('') : '<div class="hint" style="padding:8px">还没有会话</div>'}
+      </div>
+      <div class="nav-sep"></div>
+      <button class="btn btn-sm btn-ghost" id="agCtx">项目记忆</button>
+    </div>
+
+    <div class="card" style="height:100%;display:flex;flex-direction:column;overflow:hidden;padding:0">
+      <div class="card-head" style="padding:14px 18px;margin:0;border-bottom:1px solid var(--line)">
+        <div>
+          <h3 class="card-title" style="font-size:15px">打野大王</h3>
+          <p class="card-desc" style="font-size:12px">AI 管理员 · ${tools.items.length} 个工具 · 文本工具协议</p>
+        </div>
+        <button class="btn btn-sm btn-ghost" id="agToolsBtn">工具</button>
+      </div>
+
+      <div id="agMsgs" style="flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:14px"></div>
+
+      <div style="border-top:1px solid var(--line);padding:12px 14px;background:var(--bg-soft)">
+        <div class="row" style="align-items:flex-end;gap:8px">
+          <textarea id="agInput" placeholder="让 AI 干活，例如：跑一轮扫描，然后把新端点起反代"
+            style="min-height:52px;max-height:160px;resize:none;flex:1;font-family:var(--sans)"></textarea>
+          <button class="btn btn-primary" id="agSend" style="height:52px">发送</button>
+        </div>
+        <div class="hint" style="margin-top:6px">
+          Enter 发送 · Shift+Enter 换行 · 会真实执行平台操作
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  const msgsEl = document.getElementById('agMsgs');
+
+  function addMsg(role, content, extra) {
+    const div = document.createElement('div');
+    const isUser = role === 'user';
+    div.style.cssText = `display:flex;gap:10px;${isUser ? 'flex-direction:row-reverse' : ''}`;
+    const avatar = isUser ? '你' : '野';
+    div.innerHTML = `
+      <div style="flex:0 0 30px;height:30px;border-radius:50%;
+        background:${isUser ? 'var(--line-strong)' : 'var(--accent)'};
+        color:${isUser ? 'var(--ink)' : '#fff'};
+        display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600">${avatar}</div>
+      <div style="max-width:calc(100% - 50px);background:${isUser ? 'var(--accent-soft)' : 'var(--bg-elev)'};
+        border:1px solid var(--line);border-radius:10px;padding:10px 14px;
+        font-size:13.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word">
+        ${extra || ''}${esc(content)}
+      </div>`;
+    msgsEl.appendChild(div);
+    msgsEl.scrollTop = msgsEl.scrollHeight;
+    return div;
+  }
+
+  function addTool(name, args, result) {
+    const div = document.createElement('div');
+    div.style.cssText = 'margin-left:40px;font-size:12px';
+    const ok = result && result.ok;
+    div.innerHTML = `
+      <details style="background:var(--code-bg);border-radius:6px;padding:6px 10px;border-left:2px solid ${ok ? 'var(--ok)' : 'var(--err)'}">
+        <summary style="cursor:pointer;color:var(--ink-soft)">
+          <span class="mono">${esc(name)}</span>
+          <span style="color:var(--ink-faint)">${esc(JSON.stringify(args).slice(0, 80))}</span>
+        </summary>
+        <pre style="margin:6px 0 0;font-size:11.5px;white-space:pre-wrap;max-height:220px;overflow:auto;color:var(--ink-soft)">${esc(JSON.stringify(result, null, 2))}</pre>
+      </details>`;
+    msgsEl.appendChild(div);
+    msgsEl.scrollTop = msgsEl.scrollHeight;
+  }
+
+  async function loadSession(sid) {
+    agentState.sid = sid;
+    msgsEl.innerHTML = '';
+    try {
+      const s = await API.get('/api/agent/sessions/' + sid);
+      document.querySelectorAll('#agList .nav-item').forEach(b =>
+        b.classList.toggle('active', b.dataset.sid === sid));
+      (s.messages || []).forEach(m => {
+        if (m.role === 'user' || m.role === 'assistant') {
+          addMsg(m.role, m.content || '');
+          (m.tools || []).forEach(t => addTool(t.name, t.args, { ok: t.ok }));
+        }
+      });
+      if (!(s.messages || []).length) {
+        addMsg('assistant', '我是打野大王，这台平台的管理员。\n\n可以直接让我：\n· 跑一轮扫描\n· 改 FOFA 查询\n· 给新端点起反代\n· 加指纹规则\n· 写注册配方\n· 发 QQ 通知\n\n要干什么？');
+      }
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
+  document.getElementById('agNew').onclick = async () => {
+    try {
+      const r = await API.post('/api/agent/sessions', { title: '新会话' });
+      agentState.sid = r.session.id;
+      renderAgent(root);
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  document.querySelectorAll('#agList .nav-item').forEach(b => {
+    b.onclick = () => loadSession(b.dataset.sid);
+  });
+
+  document.getElementById('agCtx').onclick = async () => {
+    try {
+      const d = await API.get('/api/agent/context');
+      const mask = document.createElement('div');
+      mask.className = 'drawer-mask';
+      const drawer = document.createElement('div');
+      drawer.className = 'drawer';
+      drawer.style.width = 'min(820px, 96vw)';
+      const close = () => { mask.remove(); drawer.remove(); };
+      mask.onclick = close;
+      drawer.innerHTML = `
+        <div class="card-head">
+          <div><h3 class="card-title">项目记忆</h3>
+          <p class="card-desc">这段内容会注入 AI 的系统提示，等于它的出身记忆</p></div>
+          <button class="btn btn-sm btn-ghost" id="ctxClose">✕</button>
+        </div>
+        <textarea id="ctxBox" style="min-height:560px">${esc(d.content)}</textarea>
+        <div class="row" style="margin-top:12px">
+          <button class="btn btn-primary btn-sm" id="ctxSave">保存</button>
+          <span id="ctxMsg" class="hint"></span>
+        </div>`;
+      document.body.appendChild(mask);
+      document.body.appendChild(drawer);
+      document.getElementById('ctxClose').onclick = close;
+      document.getElementById('ctxSave').onclick = async () => {
+        try {
+          await API.post('/api/agent/context', { content: document.getElementById('ctxBox').value });
+          document.getElementById('ctxMsg').innerHTML = badge('已保存', 'badge-ok');
+        } catch (e) { document.getElementById('ctxMsg').innerHTML = badge(e.message, 'badge-err'); }
+      };
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  document.getElementById('agToolsBtn').onclick = () => {
+    const mask = document.createElement('div');
+    mask.className = 'drawer-mask';
+    const drawer = document.createElement('div');
+    drawer.className = 'drawer';
+    const close = () => { mask.remove(); drawer.remove(); };
+    mask.onclick = close;
+    drawer.innerHTML = `
+      <div class="card-head"><h3 class="card-title">可用工具 (${tools.items.length})</h3>
+        <button class="btn btn-sm btn-ghost" id="tlClose">✕</button></div>
+      <div class="table-wrap"><table><thead><tr><th>工具</th><th>说明</th><th>参数</th></tr></thead><tbody>
+      ${tools.items.map(t => `<tr>
+        <td class="mono" style="white-space:nowrap">${esc(t.name)}${t.readonly ? ' <span class="badge" style="font-size:10px">只读</span>' : ''}</td>
+        <td style="font-size:12.5px">${esc(t.desc)}</td>
+        <td class="mono" style="font-size:11.5px;color:var(--ink-faint)">${esc((t.params || []).join(', ') || '–')}</td>
+      </tr>`).join('')}
+      </tbody></table></div>`;
+    document.body.appendChild(mask);
+    document.body.appendChild(drawer);
+    document.getElementById('tlClose').onclick = close;
+  };
+
+  const input = document.getElementById('agInput');
+  const sendBtn = document.getElementById('agSend');
+
+  async function send() {
+    if (agentState.busy) return;
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    addMsg('user', text);
+    agentState.busy = true;
+    sendBtn.disabled = true;
+    sendBtn.innerHTML = '<span class="spinner"></span>';
+
+    const thinking = document.createElement('div');
+    thinking.style.cssText = 'margin-left:40px;font-size:12.5px;color:var(--ink-faint)';
+    thinking.innerHTML = '<span class="spinner"></span> 思考中…';
+    msgsEl.appendChild(thinking);
+    msgsEl.scrollTop = msgsEl.scrollHeight;
+
+    try {
+      const res = await fetch('/api/agent/chat/stream', {
+        method: 'POST',
+        headers: API.headers(),
+        body: JSON.stringify({ message: text, session_id: agentState.sid }),
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop();
+        for (const p of parts) {
+          const line = p.trim();
+          if (!line.startsWith('data: ')) continue;
+          let ev;
+          try { ev = JSON.parse(line.slice(6)); } catch (e) { continue; }
+          if (ev.type === 'tool') {
+            thinking.innerHTML = `<span class="spinner"></span> 调用 <span class="mono">${esc(ev.name)}</span>`;
+          } else if (ev.type === 'tool_result') {
+            addTool(ev.name, ev.args || {}, ev.result);
+          } else if (ev.type === 'done') {
+            thinking.remove();
+            const r = ev.result || {};
+            if (r.session_id) agentState.sid = r.session_id;
+            if (r.ok) addMsg('assistant', r.reply || '(空回复)');
+            else addMsg('assistant', '出错了：' + (r.error || '未知'));
+          }
+        }
+      }
+      thinking.remove();
+    } catch (e) {
+      thinking.remove();
+      addMsg('assistant', '请求失败：' + e.message);
+    }
+    agentState.busy = false;
+    sendBtn.disabled = false;
+    sendBtn.textContent = '发送';
+    // 刷新会话列表标题
+    API.get('/api/agent/sessions').then(d => {
+      const list = document.getElementById('agList');
+      if (!list) return;
+      list.innerHTML = (d.items || []).map(s => `
+        <button class="nav-item ${s.id === agentState.sid ? 'active' : ''}"
+          data-sid="${esc(s.id)}" style="display:block;padding:8px 10px">
+          <div style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.title || '未命名')}</div>
+          <div class="hint" style="font-size:11px">${esc((s.updated || '').slice(5, 16))} · ${s.msgs} 条</div>
+        </button>`).join('');
+      list.querySelectorAll('.nav-item').forEach(b => { b.onclick = () => loadSession(b.dataset.sid); });
+    }).catch(() => {});
+  }
+
+  sendBtn.onclick = send;
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  };
+
+  if (agentState.sid) loadSession(agentState.sid);
+  else if (items.length) loadSession(items[0].id);
+  else {
+    msgsEl.innerHTML = '';
+    addMsg('assistant', '我是打野大王，这台平台的管理员。\n\n可以直接让我：\n· 跑一轮扫描\n· 改 FOFA 查询\n· 给新端点起反代\n· 加指纹规则\n· 写注册配方\n· 发 QQ 通知\n\n要干什么？');
+  }
 }
 
 // ---------------- 采集 ----------------

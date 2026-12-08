@@ -419,6 +419,170 @@ def logs(limit: int = 200, level: str | None = None, stage: str | None = None,
     return db.query(sql, params)
 
 
+# ---------------- AI 管理 Agent ----------------
+_agent_tools_ready = False
+
+
+def _ensure_agent_tools():
+    global _agent_tools_ready
+    if _agent_tools_ready:
+        return
+    from . import agent_tools
+    agent_tools.register({
+        "db": db,
+        "get_cfg": lambda: cfg,
+        "cfgmod": cfgmod,
+        "root": ROOT,
+        "pipeline": pipeline,
+        "reload_cfg": _reload_cfg,
+    })
+    _agent_tools_ready = True
+
+
+def _reload_cfg():
+    global cfg
+    cfg = cfgmod.load()
+    pipeline.cfg = cfg
+    apply_schedule()
+
+
+@app.get("/api/agent/sessions")
+def agent_sessions(_=Depends(auth)):
+    from . import agent
+    return {"items": agent.list_sessions()}
+
+
+class AgentNew(BaseModel):
+    title: str = "新会话"
+
+
+@app.post("/api/agent/sessions")
+def agent_new(body: AgentNew, _=Depends(auth)):
+    from . import agent
+    s = agent.new_session(body.title)
+    return {"ok": True, "session": s}
+
+
+@app.get("/api/agent/sessions/{sid}")
+def agent_get(sid: str, _=Depends(auth)):
+    from . import agent
+    s = agent.load_session(sid)
+    if not s:
+        raise HTTPException(404, "会话不存在")
+    return s
+
+
+@app.delete("/api/agent/sessions/{sid}")
+def agent_del(sid: str, _=Depends(auth)):
+    from . import agent
+    return {"ok": agent.delete_session(sid)}
+
+
+class AgentChat(BaseModel):
+    message: str
+    session_id: str | None = None
+    max_steps: int = 8
+
+
+@app.post("/api/agent/chat")
+def agent_chat(body: AgentChat, _=Depends(auth)):
+    from . import agent
+    _ensure_agent_tools()
+    if body.session_id:
+        sess = agent.load_session(body.session_id)
+        if not sess:
+            sess = agent.new_session(body.message[:30])
+    else:
+        sess = agent.new_session(body.message[:30])
+    res = agent.run_turn(cfg, sess, body.message, max_steps=body.max_steps)
+    res["session_id"] = sess["id"]
+    return res
+
+
+@app.post("/api/agent/chat/stream")
+async def agent_chat_stream(body: AgentChat, _=Depends(auth)):
+    """SSE 流式返回思考/工具调用/最终回复。"""
+    from fastapi.responses import StreamingResponse
+    import asyncio
+    from . import agent
+    _ensure_agent_tools()
+
+    if body.session_id:
+        sess = agent.load_session(body.session_id)
+        if not sess:
+            sess = agent.new_session(body.message[:30])
+    else:
+        sess = agent.new_session(body.message[:30])
+
+    events: list[dict] = []
+    done = {"v": False, "res": None}
+
+    def worker():
+        try:
+            def on_event(ev):
+                events.append(ev)
+            r = agent.run_turn(cfg, sess, body.message, on_event=on_event,
+                               max_steps=body.max_steps)
+            r["session_id"] = sess["id"]
+            done["res"] = r
+        except Exception as e:
+            done["res"] = {"ok": False, "error": f"{type(e).__name__}: {e}",
+                           "session_id": sess["id"]}
+        finally:
+            done["v"] = True
+
+    import threading
+    threading.Thread(target=worker, daemon=True).start()
+
+    async def gen():
+        sent = 0
+        while True:
+            while sent < len(events):
+                ev = events[sent]
+                sent += 1
+                yield ("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode()
+            if done["v"] and sent >= len(events):
+                yield ("data: " + json.dumps({"type": "done", "result": done["res"]},
+                                             ensure_ascii=False) + "\n\n").encode()
+                break
+            await asyncio.sleep(0.25)
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.get("/api/agent/tools")
+def agent_tools(_=Depends(auth)):
+    _ensure_agent_tools()
+    from . import agent
+    return {"items": [
+        {"name": t["name"], "desc": t["desc"],
+         "params": list((t["params"] or {}).keys()),
+         "readonly": t["readonly"]}
+        for t in agent.TOOLS.values()
+    ]}
+
+
+@app.get("/api/agent/context")
+def agent_context(_=Depends(auth)):
+    from . import agent
+    return {"path": str(agent.CONTEXT_FILE),
+            "exists": agent.CONTEXT_FILE.exists(),
+            "content": agent.CONTEXT_FILE.read_text(encoding="utf-8")
+            if agent.CONTEXT_FILE.exists() else ""}
+
+
+class ContextWrite(BaseModel):
+    content: str
+
+
+@app.post("/api/agent/context")
+def agent_context_write(body: ContextWrite, _=Depends(auth)):
+    from . import agent
+    agent.CONTEXT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    agent.CONTEXT_FILE.write_text(body.content, encoding="utf-8")
+    return {"ok": True, "bytes": len(body.content)}
+
+
 # ---------------- 注册机 ----------------
 @app.get("/api/mail/providers")
 def mail_providers(_=Depends(auth)):
