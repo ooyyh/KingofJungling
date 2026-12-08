@@ -56,6 +56,19 @@ class Pipeline:
             else:
                 self.log("FOFA MCP 未配置 token，跳过", "warn", stage)
 
+        # IA 指纹日扫（sglang/vllm 等引擎指纹，自带全套测量）
+        iac = self.cfg.get("ia_scan") or {}
+        if iac.get("enabled"):
+            from .ia_scan import run_daily_scan
+            res = run_daily_scan(self.cfg, self.db,
+                                 on_log=lambda m: self.log(m, "info", stage))
+            self.stats["ia_scan"] = res
+            self.log(f"IA指纹日扫: 目标 {res.get('targets', 0)} · "
+                     f"noauth {res.get('noauth', 0)} · "
+                     f"对话验证 {res.get('chat_verified', 0)} · "
+                     f"测速 {res.get('with_speed', 0)} · "
+                     f"上下文 {res.get('ctx_tested', 0)}", "info", stage)
+
         # FOFA 直连
         fc = c.get("fofa") or {}
         if fc.get("enabled") and fc.get("queries"):
@@ -336,41 +349,62 @@ class Pipeline:
         candidates = rows[:max_new * 2]
         self.log(f"注册候选 {len(candidates)} 个（今日上限 {max_new}）", "info", stage)
 
-        # ---- 准入预筛：必须是 LLM 网关，营销页踢出去 ----
+        # ---- 准入预筛：必须有真实可调的注册 API（杜绝营销页/导航站）----
         screened: list[dict] = []
         for ep in candidates:
             url = ep.get("url") or ep.get("api_base") or ""
             if not url:
                 continue
+            base = url.rstrip("/")
+            # 硬标准: 注册端点必须真实存在且接受请求
+            reg_ok = False
+            reg_mode = ""
             try:
-                r = requests.get(url, timeout=12, verify=False, headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                  "Chrome/134.0.0.0 Safari/537.36"})
-                body = (r.text or "")[:20000].lower()
+                r = requests.post(base + "/api/auth/register/code", timeout=8,
+                                  verify=False, headers=UA,
+                                  json={"email": "probe@invalid.invalid"})
+                if r.status_code in (200, 204):
+                    reg_ok, reg_mode = True, "email_code"
+                elif r.status_code == 400 or r.status_code == 422:
+                    # 参数校验错 = 端点存在
+                    reg_ok, reg_mode = True, "email_code"
             except Exception:
-                # 连不上 → 踢出队列
-                self.db.execute(
-                    "UPDATE endpoints SET registered=-1, registered_at=?, "
-                    "status='dead' WHERE id=?", (now(), ep["id"]))
-                continue
-            llm_signals = sum(1 for kw in (
-                "/v1/chat/completions", "openai", "claude", "gpt", "deepseek",
-                "qwen", "llm", "api key", "api 网关", "中转", "令牌", "模型",
-                "chat", "助手") if kw in body)
-            marketing_signals = sum(1 for kw in (
-                "request a demo", "book a demo", "talk to sales", "sales team",
-                "marketing automation") if kw in body)
-            if llm_signals >= 2 and marketing_signals < 2:
+                pass
+            if not reg_ok:
+                try:
+                    r = requests.post(base + "/api/user/register", timeout=8,
+                                      verify=False, headers=UA,
+                                      json={"username": "probe_x",
+                                            "password": "Probe123456!"})
+                    if r.status_code in (200, 201, 400, 422):
+                        body = (r.text or "")[:500].lower()
+                        if "turnstile" not in body and "captcha" not in body:
+                            reg_ok, reg_mode = True, "direct"
+                except Exception:
+                    pass
+            if not reg_ok:
+                try:
+                    r = requests.post(base + "/api/auth/register", timeout=8,
+                                      verify=False, headers=UA,
+                                      json={"email": "probe@invalid.invalid",
+                                            "password": "Probe123456!"})
+                    if r.status_code in (200, 201, 422):
+                        reg_ok, reg_mode = True, "email_code"
+                except Exception:
+                    pass
+            if reg_ok:
+                ep["reg_mode"] = reg_mode
                 screened.append(ep)
+                self.log(f"预筛通过 {url[:50]}（{reg_mode}）", "info", stage)
             else:
+                # 没有注册 API = 不是送额度站，踢掉
                 self.db.execute(
                     "UPDATE endpoints SET registered=-1, registered_at=?, "
                     "status='dead' WHERE id=?", (now(), ep["id"]))
-                self.log(f"预筛淘汰 {url[:50]}"
-                         f"（LLM信号{llm_signals}/营销{marketing_signals}）",
+                self.log(f"预筛淘汰 {url[:50]}（无注册 API，非送额度站）",
                          "info", stage)
         candidates = screened
-        self.log(f"预筛后剩 {len(candidates)} 个", "info", stage)
+        self.log(f"预筛后剩 {len(candidates)} 个（全部有真实注册 API）", "info", stage)
 
         made: list[dict] = []
         tried: set[int] = set()

@@ -161,6 +161,26 @@ qq_agent:
   # QQ 里发这些 = 快捷命令
   # /status 状态   /reset 开新会话   其他文本直接进 Agent
 
+# ===== IA 指纹日扫（sglang/vllm/llamacpp 等，测活+鉴权+上下文+测速）=====
+ia_scan:
+  enabled: true
+  engines:                   # 留空 = 全部
+    - sglang
+    - vllm
+    - llamacpp
+    - localai
+    - lmstudio
+    - koboldcpp
+    - tensorfold
+    - ollama
+    - openai-compat
+    - aistudio2api
+    - one-api
+    - new-api
+  size: 5000                 # 每引擎单次采集上限（MCP 一次额度）
+  concurrency: 32            # 测量并发
+  ctx_limit: 20              # 每天测上下文的端点数（二分慢，限量）
+
 # ===== Goal 目标模式（QQ 里 /goal 描述 即启动自主执行）=====
 goal:
   enabled: true
