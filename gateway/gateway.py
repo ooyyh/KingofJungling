@@ -66,6 +66,70 @@ USAGE: dict[str, dict] = {}
 USAGE_LOCK = threading.Lock()
 WINDOW_SEC = 3600   # 滑动窗口 1 小时
 
+# ---- 熔断器（借鉴 ARTEX llmpool/health.go）----
+# State: 连续失败计数 + trip 次数 + OpenUntil
+# 冷却阶梯: 1st trip 1min, 2nd 5min, 之后 30min
+# 确定性失败(402/401) 第 1 次就跳闸; 瞬态(429/5xx) 连续 3 次才跳
+# 状态持久化到 data/gateway_breakers.json, 重启不丢
+BREAKER_FILE = ROOT / "data" / "gateway_breakers.json"
+BREAKER_LADDER = [60, 300, 1800]     # 秒
+SOFT_TRIP_AFTER = 3
+BREAKERS: dict[str, dict] = {}       # id -> {fails, trips, open_until, last_err, lane}
+_BREAKER_LOCK = threading.Lock()
+
+
+def _breaker_load() -> None:
+    global BREAKERS
+    try:
+        if BREAKER_FILE.exists():
+            BREAKERS = json.loads(BREAKER_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        BREAKERS = {}
+
+
+def _breaker_save() -> None:
+    try:
+        BREAKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        BREAKER_FILE.write_text(json.dumps(BREAKERS, ensure_ascii=False, indent=1),
+                                encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _breaker_is_open(uid: str) -> bool:
+    with _BREAKER_LOCK:
+        st = BREAKERS.get(uid)
+        if not st:
+            return False
+        return time.time() < st.get("open_until", 0)
+
+
+def _breaker_record(uid: str, ok: bool, err: str = "",
+                    deterministic: bool = False) -> bool:
+    """记一次结果。返回是否刚跳闸。"""
+    tripped = False
+    with _BREAKER_LOCK:
+        st = BREAKERS.setdefault(uid, {"fails": 0, "trips": 0,
+                                       "open_until": 0, "last_err": ""})
+        if ok:
+            st["fails"] = 0      # Pass 清零失败计数（trips 不清，进下一档）
+            st["open_until"] = 0
+        else:
+            st["fails"] += 1
+            st["last_err"] = (err or "")[:200]
+            st["last_at"] = time.time()
+            should_trip = (deterministic and st["fails"] >= 1) or \
+                          (st["fails"] >= SOFT_TRIP_AFTER)
+            if should_trip:
+                st["trips"] += 1
+                idx = min(st["trips"], len(BREAKER_LADDER)) - 1
+                st["open_until"] = time.time() + BREAKER_LADDER[idx]
+                st["fails"] = 0
+                tripped = True
+    if tripped or ok:
+        _breaker_save()
+    return tripped
+
 
 def db() -> sqlite3.Connection:
     c = sqlite3.connect(str(DB_PATH), timeout=30)
@@ -263,6 +327,36 @@ def _parse_model(model: str) -> tuple[str, str]:
     return "", model
 
 
+# ---------------- 经验沉淀（网关独立进程，直接写文件）----------------
+def _kb_sched_lesson(u: dict, status: int) -> None:
+    try:
+        from pathlib import Path as _P
+        p = _P(__file__).resolve().parent.parent / "kb" / "scheduling" / "lessons.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        text = p.read_text(encoding="utf-8") if p.exists() else "# 调度经验\n\n"
+        import hashlib as _h
+        import re as _re
+        fp = _h.md5(f"{u['channel']}|{status}".encode()).hexdigest()[:10]
+        if fp in text:
+            # count+1
+            def _bump(m):
+                return f"- **count**: {int(m.group(1))+1}"
+            text = _re.sub(r"- \*\*count\*\*: (\d+)", _bump, text, count=0)
+        else:
+            entry = (f"## {u['channel']} 返回 {status}\n\n"
+                     f"- **type**: {u['type']}\n"
+                     f"- **quota_type**: {u.get('quota_type')}\n"
+                     f"- **count**: 1\n"
+                     f"- **last**: {time.strftime('%Y-%m-%d %H:%M')}\n"
+                     f"- **fp**: `{fp}`\n\n"
+                     f"**教训**: {'额度耗尽(402)' if status==402 else '限流(429)'}，"
+                     f"调度权重清零 + 10 分钟冷却\n\n")
+            text += entry
+        p.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+
+
 # ---------------- 智能调度 ----------------
 def track_usage(u: dict, pin: int, pout: int) -> None:
     """记一次用量（滑动窗口）。"""
@@ -336,21 +430,24 @@ def _sched_weight(u: dict) -> float:
 
 
 def _candidates(model: str) -> list[tuple[dict, str]]:
-    """返回 [(upstream, 真实模型名)] 候选列表，按调度权重排序。"""
+    """返回 [(upstream, 真实模型名)] 候选列表，按调度权重排序。跳过熔断 open 的。"""
     ch, real = _parse_model(model)
     with _lock:
         ups = list(UPSTREAMS.values())
     out = []
     for u in ups:
+        if _breaker_is_open(u["id"]):
+            continue          # 冷却中，跳过
         if not (u.get("models") or []):
             continue
         if ch and u["channel"] != ch:
             continue
         if real in u["models"]:
             out.append((u, real))
-    if not out and not ch:
+    if not out and not ch and not _breaker_all_open():
         for u in ups:
-            out.append((u, real))
+            if not _breaker_is_open(u["id"]):
+                out.append((u, real))
     # 智能调度排序: 权重 + 同权重按稳定散列打散（负载均衡）
     import hashlib
     def jitter(u: dict) -> float:
@@ -358,6 +455,27 @@ def _candidates(model: str) -> list[tuple[dict, str]]:
         return int(h[:8], 16) / 0xFFFFFFFF
     out.sort(key=lambda x: (-_sched_weight(x[0]), jitter(x[0])))
     return out[:8]
+
+
+def _breaker_all_open() -> bool:
+    with _lock:
+        ups = list(UPSTREAMS.values())
+    if not ups:
+        return True
+    return all(_breaker_is_open(u["id"]) for u in ups)
+
+
+def _is_quota_error(status: int, body: str) -> bool:
+    """确定性额度失败（欠费/坏key）——第 1 次就跳闸。
+    区分「欠费」（换号才能解决）和「限流」（等一会就好）。"""
+    if status in (402, 401):
+        return True
+    low = (body or "").lower()
+    for kw in ("insufficient_quota", "billing_not_active", "credit balance",
+               "insufficient funds", "exceeded your current quota"):
+        if kw in low:
+            return True
+    return False
 
 
 # ---------------- App ----------------
@@ -504,6 +622,7 @@ def _forward(body: dict, model: str):
                         return d, u
                     last_err = f"{u['channel']}: 空回复"
                     _mark(u, False)
+                    _breaker_record(u["id"], False, "empty_reply")
                     STATE["stats"]["failovers"] += 1
                 else:
                     content = ""
@@ -519,30 +638,32 @@ def _forward(body: dict, model: str):
                         STATE["stats"]["tokens_in"] += pin
                         STATE["stats"]["tokens_out"] += pout
                         track_usage(u, pin, pout)
+                        _breaker_record(u["id"], True)
                         d["model"] = f"{u['channel']}/{real_model}"
                         d["_wh_upstream"] = u["id"]
                         return d, u
                     last_err = f"{u['channel']}: 空回复"
                     _mark(u, False)
+                    _breaker_record(u["id"], False, "empty_reply")
                     STATE["stats"]["failovers"] += 1
             else:
                 last_err = f"{u['channel']}: HTTP {r.status_code}"
                 _mark(u, False)
                 STATE["stats"]["failovers"] += 1
-                # 402=欠费 429=限流: 额度问题，重罚让调度避开
-                if r.status_code in (402, 429):
-                    with USAGE_LOCK:
-                        rec = USAGE.setdefault(u["id"], {"tokens_in": 0, "tokens_out": 0,
-                                                         "requests": 0,
-                                                         "window_start": time.time(),
-                                                         "window_tokens": 0})
-                        rec["quota_dead"] = time.time()
-                    _mark(u, False)
-                    _mark(u, False)   # 双重扣分
+                det = _is_quota_error(r.status_code, r.text or "")
+                tripped = _breaker_record(u["id"], False,
+                                          f"HTTP {r.status_code}",
+                                          deterministic=det)
+                if tripped:
+                    print(f"[breaker] {u['channel']} tripped: HTTP {r.status_code}",
+                          flush=True)
+                if det:
+                    _kb_sched_lesson(u, r.status_code)
         except Exception as e:
             last_err = f"{u['channel']}: {type(e).__name__}"
             _mark(u, False)
             STATE["stats"]["failovers"] += 1
+            _breaker_record(u["id"], False, type(e).__name__)
     raise HTTPException(502, f"全部上游失败: {last_err}")
 
 
@@ -569,6 +690,7 @@ def _stream(body: dict, model: str):
 
     def gen():
         got_any = False
+        emitted = False
         for u, real_model in cands:
             payload = dict(body)
             payload["model"] = real_model
@@ -583,11 +705,14 @@ def _stream(body: dict, model: str):
                                    verify=False) as r:
                     if r.status_code != 200:
                         _mark(u, False)
+                        _breaker_record(u["id"], False, f"HTTP {r.status_code}",
+                                        deterministic=_is_quota_error(r.status_code, ""))
                         continue
                     for chunk in r.iter_lines(chunk_size=1024):
                         if chunk:
                             got = True
                             got_any = True
+                            emitted = True
                             # 把 chunk 里的 model 字段改成渠道前缀
                             try:
                                 s = chunk.decode("utf-8", "replace")
@@ -601,10 +726,14 @@ def _stream(body: dict, model: str):
                                 pass
                             yield chunk + b"\n\n"
                     _mark(u, True)
+                    _breaker_record(u["id"], True)
                     if got:
                         return
             except Exception:
                 _mark(u, False)
+                _breaker_record(u["id"], False, "stream_err")
+                if emitted:
+                    break
                 continue
         if not got_any:
             yield (b"data: " + json.dumps(
@@ -631,6 +760,7 @@ def main():
     a = p.parse_args()
     STATE["key"] = a.key
     STATE["port"] = a.port
+    _breaker_load()
     sync_upstreams()
     health_check()
     threading.Thread(target=_bg_loop, args=(a.check_interval,), daemon=True).start()

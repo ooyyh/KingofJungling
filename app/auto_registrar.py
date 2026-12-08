@@ -101,9 +101,21 @@ class MailChannel:
                 else:
                     self._mk_1secmail()
                 self.provider = p
+                # 沉淀可用性
+                try:
+                    from . import knowledge
+                    knowledge.on_mail_event(p, "可用", f"建号成功 {self.address}")
+                except Exception:
+                    pass
                 return self
             except Exception as e:
                 last = e
+                # 沉淀失败
+                try:
+                    from . import knowledge
+                    knowledge.on_mail_event(p, "失败", f"{type(e).__name__}: {e}")
+                except Exception:
+                    pass
                 self.log(f"邮箱渠道 {p} 失败: {e}")
         raise RuntimeError(f"所有邮箱渠道失败: {last}")
 
@@ -155,6 +167,7 @@ class MailChannel:
     def wait_code(self, timeout: int = 150) -> str | None:
         deadline = time.time() + timeout
         seen: set[str] = set()
+        result = None
         while time.time() < deadline:
             time.sleep(4)
             try:
@@ -176,8 +189,18 @@ class MailChannel:
                                  full.get("html")] if x)
                 m2 = re.search(r"\b(\d{4,8})\b", text)
                 if m2:
-                    return m2.group(1)
-        return None
+                    result = m2.group(1)
+                    break
+            if result:
+                break
+        if not result:
+            try:
+                from . import knowledge
+                knowledge.on_mail_event(self.provider, "慢",
+                                        f"{timeout}s 未收到验证码")
+            except Exception:
+                pass
+        return result
 
     def wait_link(self, timeout: int = 150, pattern: str = "") -> str | None:
         deadline = time.time() + timeout
@@ -439,6 +462,21 @@ class AutoRegistrar:
             # 5. 实测
             if out.get("api_key"):
                 out["test"] = self._verify_key(out, log)
+            # 经验沉淀
+            try:
+                from . import knowledge
+                knowledge.on_register_success(base, mode, profile, out)
+            except Exception:
+                pass
+        else:
+            # 失败也要沉淀踩坑
+            try:
+                from . import knowledge
+                knowledge.on_register_failure(base, out.get("mode") or mode,
+                                              out.get("step") or "profile",
+                                              out.get("error") or "未知")
+            except Exception:
+                pass
 
         out["url"] = base
         out["mode"] = mode

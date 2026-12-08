@@ -336,6 +336,42 @@ class Pipeline:
         candidates = rows[:max_new * 2]
         self.log(f"注册候选 {len(candidates)} 个（今日上限 {max_new}）", "info", stage)
 
+        # ---- 准入预筛：必须是 LLM 网关，营销页踢出去 ----
+        screened: list[dict] = []
+        for ep in candidates:
+            url = ep.get("url") or ep.get("api_base") or ""
+            if not url:
+                continue
+            try:
+                r = requests.get(url, timeout=12, verify=False, headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                  "Chrome/134.0.0.0 Safari/537.36"})
+                body = (r.text or "")[:20000].lower()
+            except Exception:
+                # 连不上 → 踢出队列
+                self.db.execute(
+                    "UPDATE endpoints SET registered=-1, registered_at=?, "
+                    "status='dead' WHERE id=?", (now(), ep["id"]))
+                continue
+            llm_signals = sum(1 for kw in (
+                "/v1/chat/completions", "openai", "claude", "gpt", "deepseek",
+                "qwen", "llm", "api key", "api 网关", "中转", "令牌", "模型",
+                "chat", "助手") if kw in body)
+            marketing_signals = sum(1 for kw in (
+                "request a demo", "book a demo", "talk to sales", "sales team",
+                "marketing automation") if kw in body)
+            if llm_signals >= 2 and marketing_signals < 2:
+                screened.append(ep)
+            else:
+                self.db.execute(
+                    "UPDATE endpoints SET registered=-1, registered_at=?, "
+                    "status='dead' WHERE id=?", (now(), ep["id"]))
+                self.log(f"预筛淘汰 {url[:50]}"
+                         f"（LLM信号{llm_signals}/营销{marketing_signals}）",
+                         "info", stage)
+        candidates = screened
+        self.log(f"预筛后剩 {len(candidates)} 个", "info", stage)
+
         made: list[dict] = []
         tried: set[int] = set()
         for ep in candidates:
@@ -561,6 +597,15 @@ class Pipeline:
                     exhausted.append(dict(cr))
                     self.log(f"凭据额度耗尽 {cr['platform']}（402/429）→ 待补号",
                              "warn", stage)
+                    try:
+                        from . import knowledge
+                        knowledge.on_sched_lesson(
+                            f"额度耗尽（{cr['platform']}，{r.status_code}）",
+                            f"凭据 {cr['platform']} 返回 {r.status_code}，"
+                            f"quota_type={cr.get('quota_type')}",
+                            "触发自动补号；周期性额度等重置后复活")
+                    except Exception:
+                        pass
                 else:
                     self.db.execute(
                         "UPDATE credentials SET status='unknown', checked_at=? WHERE id=?",

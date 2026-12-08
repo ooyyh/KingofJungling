@@ -81,6 +81,25 @@ rules:
             - body: "免费试用"
             - body: "无需登录"
 
+  # 排除纯营销/销售/SaaS 落地页（不是 LLM 渠道）
+  - id: dead_marketing_page
+    kind: dead
+    score: -50
+    evidence: 营销/销售/SaaS 落地页，非 LLM 渠道
+    match:
+      any:
+        - title: "order photos"
+        - title: "lead"
+        - title: "crm"
+        - title: "sales platform"
+        - title: "printing"
+        - title: "marketing automation"
+        - title: "e-card"
+        - title: "recognition"
+        - body: "request a demo"
+        - body: "book a demo"
+        - body: "talk to sales"
+
   # ============================================================
   # 二、OpenAI 兼容网关（最高价值）
   # ============================================================
@@ -434,28 +453,75 @@ rules:
         - body: "ai agent for support"
 
   # ============================================================
-  # 七、需注册 / 免费额度（交给注册机）—— 用户核心诉求，高分
+  # 七、需注册 / 免费额度（交给注册机）—— 用户核心诉求
+  # 必须同时命中「注册/试用」和「LLM 网关特征」，纯营销页丢弃
   # ============================================================
   - id: free_tier_signup
     kind: register_flow
     score: 75
-    evidence: 注册送免费额度（通用）
+    evidence: 注册送免费额度（LLM 网关站）
     match:
       all:
         - any:
             - body: "free trial"
             - body: "free credits"
-            - body: "free tokens"
             - body: "sign up for free"
             - body: "get started free"
             - body: "免费额度"
             - body: "免费试用"
             - body: "送额度"
-        - any:
+        - any:            # ← 必须有 LLM 特征
+            - body: "/v1/chat/completions"
+            - body: "openai"
+            - body: "claude"
+            - body: "gpt-"
+            - body: "deepseek"
+            - body: "llm"
+            - body: "chat completions"
             - body: "api key"
-            - body: "get started"
-            - body: "create account"
-            - body: "获取密钥"
+            - body: "模型"
+        - not_any:        # ← 排除纯营销/销售站
+            - title: "crm"
+            - title: "sales"
+            - title: "lead"
+            - title: "marketing"
+            - title: "photos"
+            - title: "printing"
+
+  - id: llm_gateway_registration
+    kind: auto_register
+    score: 92
+    evidence: LLM API 网关（开放注册 + 明确的密钥/模型特征）
+    match:
+      all:
+        - any:
+            - body: "注册"
+            - body: "register"
+            - body: "sign up"
+        - any:
+            - body: "api 网关"
+            - body: "api gateway"
+            - body: "one api"
+            - body: "new api"
+            - body: "中转"
+            - body: "relay"
+            - body: "令牌"
+            - body: "token"
+            - body: "api key"
+            - body: "密钥"
+        - any:
+            - body: "/v1/chat/completions"
+            - body: "openai"
+            - body: "claude"
+            - body: "gpt"
+            - body: "deepseek"
+            - body: "qwen"
+            - body: "llm"
+            - body: "模型"
+        - not_any:
+            - title: "crm"
+            - title: "photos"
+            - title: "printing"
 
   - id: openrouter_like
     kind: register_flow

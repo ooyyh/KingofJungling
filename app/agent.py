@@ -345,10 +345,45 @@ def _call_llm(cfg: dict, messages: list[dict], timeout: int = 180) -> dict:
 # ============================================================
 # Agent 主循环
 # ============================================================
+def _compact_session(sess: dict, keep_head: int = 2, keep_tail: int = 20) -> None:
+    """压缩会话：保最早几条 + 最近几条，中间的替换为一行摘要。
+
+    借鉴 ARTEX compaction: minor 折叠冷节点。我们简单版——
+    中间的 user/assistant 消息压成「[已压缩 N 条历史，共 X 字节]」。
+    """
+    msgs = sess.get("messages") or []
+    if len(msgs) <= keep_head + keep_tail + 2:
+        return
+    head = msgs[:keep_head]
+    mid = msgs[keep_head:-keep_tail]
+    tail = msgs[-keep_tail:]
+    mid_bytes = sum(len(str(m.get("content") or "")) for m in mid)
+    mid_tools = sum(len(m.get("tools") or []) for m in mid)
+    compact_marker = {
+        "role": "user",
+        "content": (f"[已压缩 {len(mid)} 条历史消息（{mid_bytes//1000}k 字节，"
+                    f"{mid_tools} 次工具调用）。关键结论请从最近消息推断。]"),
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    sess["messages"] = head + [compact_marker] + tail
+    sess["compacted_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _tool_fingerprint(name: str, args: dict) -> str:
+    import hashlib
+    return hashlib.md5(f"{name}|{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                       .encode()).hexdigest()[:12]
+
+
 def run_turn(cfg: dict, sess: dict, user_msg: str,
              on_event: Callable | None = None,
              max_steps: int = 8) -> dict:
-    """执行一轮对话。返回 {reply, steps, tools_used}。"""
+    """执行一轮对话。返回 {reply, steps, tools_used}。
+
+    防护（借鉴 ARTEX failloop/antipoll）:
+    - 同一工具 + 同一参数 连续失败 3 次 → 判定死循环，中止并提示换方法
+    - 同一工具 + 同一参数 完全重复调用 → 只执行第一次，后续直接复用结果
+    """
     emit = on_event or (lambda ev: None)
 
     sess["messages"].append({"role": "user", "content": user_msg,
@@ -363,6 +398,9 @@ def run_turn(cfg: dict, sess: dict, user_msg: str,
 
     tools_used: list[dict] = []
     final_reply = ""
+    fail_streak: dict[str, tuple[int, str]] = {}     # fp -> (count, last_err)
+    result_cache: dict[str, dict] = {}               # fp -> result
+    loop_guard_hit = ""
 
     for step in range(max_steps):
         emit({"type": "thinking", "step": step})
@@ -389,23 +427,76 @@ def run_turn(cfg: dict, sess: dict, user_msg: str,
         for c in calls:
             name, args = c["name"], c["args"]
             emit({"type": "tool", "name": name, "args": args})
+            fp = _tool_fingerprint(name, args)
+
+            # ---- 失败循环守卫（借鉴 ARTEX failloop: 同输入同错误 3 次 = 死循环）----
+            streak = fail_streak.get(fp)
+            if streak and streak[0] >= 3:
+                loop_guard_hit = f"工具 {name} 用相同参数连续失败 3 次（{streak[1][:80]}）"
+                results_text.append(
+                    f"[TOOL BLOCKED] {name}\n失败循环守卫触发：相同参数已连续失败 3 次，"
+                    f"停止重试。请换方法、换参数，或报告此问题。")
+                continue
+
+            # ---- 结果缓存（同参数成功过的直接复用）----
+            if fp in result_cache:
+                r = result_cache[fp]
+                tools_used.append({"name": name, "args": args,
+                                   "ok": r.get("ok", False), "cached": True,
+                                   "ts": time.strftime("%H:%M:%S")})
+                emit({"type": "tool_result", "name": name, "result": r, "cached": True})
+                body = json.dumps(r, ensure_ascii=False)
+                if len(body) > 6000:
+                    body = body[:6000] + "...(截断)"
+                results_text.append(f"[TOOL RESULT cached] {name}\n{body}")
+                continue
+
             r = execute_tool(name, args)
             tools_used.append({"name": name, "args": args,
                                "ok": r.get("ok", False),
                                "ts": time.strftime("%H:%M:%S")})
             emit({"type": "tool_result", "name": name, "result": r})
+            # 记录成功/失败序列
+            if r.get("ok", False):
+                fail_streak.pop(fp, None)
+                result_cache[fp] = r
+            else:
+                prev = fail_streak.get(fp, (0, ""))
+                fail_streak[fp] = (prev[0] + 1,
+                                   str(r.get("error") or r.get("detail") or ""))
             # 结果截断，避免上下文爆炸
             body = json.dumps(r, ensure_ascii=False)
             if len(body) > 6000:
                 body = body[:6000] + "...(截断)"
             results_text.append(f"[TOOL RESULT] {name}\n{body}")
 
-        msgs.append({"role": "user",
-                     "content": "\n\n".join(results_text) +
-                     "\n\n继续。如果任务完成就直接给最终回答，不要输出 tool 块。"})
+        suffix = ("\n\n继续。如果任务完成就直接给最终回答，不要输出 tool 块。")
+        if loop_guard_hit:
+            suffix += f"\n\n⚠️ {loop_guard_hit}——不要再重试同样的调用。"
+        msgs.append({"role": "user", "content": "\n\n".join(results_text) + suffix})
 
     if not final_reply:
         final_reply = "（达到最大步数，未得出最终结论）"
+
+    # ---- 上下文遥测（借鉴 ARTEX llmrec: 只记大小不记内容）----
+    tel = {
+        "system_bytes": len(system),
+        "messages": len(msgs),
+        "user_bytes": sum(len(m.get("content") or "") for m in msgs
+                          if m.get("role") == "user"),
+        "assistant_bytes": sum(len(m.get("content") or "") for m in msgs
+                               if m.get("role") == "assistant"),
+        "total_bytes": sum(len(m.get("content") or "") for m in msgs),
+        "tools_used": len(tools_used),
+        "loop_guard": loop_guard_hit or None,
+    }
+    sess.setdefault("telemetry", []).append(tel)
+
+    # 超限压缩：总字节 > 400k 时把老消息摘要掉（保头保尾）
+    total = tel["total_bytes"]
+    if total > 400_000:
+        _compact_session(sess)
+        final_reply = f"\n\n（会话已达 {total//1000}k 字节，已自动压缩历史）" + final_reply
 
     sess["messages"].append({"role": "assistant", "content": final_reply,
                              "tools": tools_used,
