@@ -1,0 +1,15 @@
+host: api.chenyii.com
+learned_at: '2026-12-08T14:37:14'
+profile:
+  mode: email_code
+  send_code: /api/auth/register/code
+  register: /api/auth/register
+  login: /api/auth/login
+  key_paths:
+  - /api/api-keys
+  - /api/keys
+  - /api/token
+  - /api/tokens
+  needs_captcha: false
+last_result:
+  ok: true

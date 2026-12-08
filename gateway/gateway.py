@@ -1,28 +1,27 @@
 # -*- coding: utf-8 -*-
-"""WildHunt 聚合网关 —— 单入口、自动路由、故障切换。
+"""WildHunt 聚合网关 v2 —— 唯一端口，渠道前缀模型，自动路由。
 
-解决什么问题:
-    打野平台每天产出一堆可用端点/注册账号/反代实例，分散在各端口。
-    网关把它们聚成一个入口:
+设计:
+    所有上游（注册账号 key / 无鉴权端点 / 反代实例）收敛到一个入口:
 
         http://38.76.223.107:2399/v1
 
-    任何 OpenAI SDK 指过来，请求自动路由到当时最健康的上游，
-    挂了自动切换下一个，全程无感。
+    模型 ID 带渠道前缀:
+        chenyii.com/deepseek-v4-flash     ← 注册渠道
+        54.90.20.181/qwen2.5:14b          ← 无鉴权 Ollama
+        azaki2142.com/gpt-4o              ← 兼容端点
 
-上游来源（自动发现）:
-    1. instances 表 status=running 的反代实例（type=instance）
-    2. credentials 表 status=active 且有 api_key 的（type=credential）
-    3. endpoints 表 status=alive auth=none 的（type=endpoint）
+    路由:
+        - 带前缀 → 精确路由该渠道（请求时剥掉前缀用真实模型名）
+        - 不带前缀 → 全局搜有该模型的所有渠道，按健康分排序
+        - 渠道挂了 → 自动切换下一个同模型渠道
 
-路由策略:
-    - 按模型: /v1/models 汇总全部上游模型。请求带 model=X 时优先路由到拥有 X 的上游
-    - 健康分: 每个上游维护 score，成功 +1，失败 -3，定期健康检查重置
-    - 故障切换: 逐个试候选，全挂才 502
-    - 兜底: 模型找不到时选全局最优上游透传
+上游来源（自动发现，每 5 分钟刷新）:
+    1. credentials 表 status=active 有 api_key（渠道名=platform）
+    2. endpoints 表 status=alive auth=none（渠道名=host）
+    3. instances 表 running（渠道名=host，兼容期保留）
 
-用法:
-    python gateway.py --port 2399 --key 727828mkW!
+健康分: 成功 +1 / 失败 -3，拉模型成功也加分。
 """
 from __future__ import annotations
 
@@ -48,68 +47,73 @@ except Exception:
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / "data" / "wildhunt.db"
 
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"}
 
-STATE: dict[str, Any] = {
-    "key": "",
-    "port": 2399,
-    "started": time.time(),
-    "stats": {"requests": 0, "errors": 0, "failovers": 0,
-              "tokens_in": 0, "tokens_out": 0},
-}
+STATE: dict[str, Any] = {"key": "", "port": 2399, "started": time.time(),
+                         "stats": {"requests": 0, "errors": 0, "failovers": 0,
+                                   "tokens_in": 0, "tokens_out": 0}}
 
-# upstream_id -> {type, name, base, api_key, score, last_ok, last_err, models}
+# id -> {channel, type, base, api_key, protocol, score, models, ...}
 UPSTREAMS: dict[str, dict] = {}
 _lock = threading.Lock()
 
 
-# ---------------- DB ----------------
 def db() -> sqlite3.Connection:
     c = sqlite3.connect(str(DB_PATH), timeout=30)
     c.row_factory = sqlite3.Row
     return c
 
 
+def _channel_name(host_or_url: str) -> str:
+    """渠道名：取 host，去掉端口和 www/api 前缀，不能含 /。"""
+    s = (host_or_url or "").strip()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    s = s.split("/")[0].split(":")[0].lower()
+    for pre in ("www.", "api."):
+        if s.startswith(pre) and s.count(".") > 1:
+            s = s[len(pre):]
+    return s or "unknown"
+
+
 # ---------------- 上游发现 ----------------
 def discover() -> list[dict]:
-    """从库里捞出所有可用上游。"""
     out: list[dict] = []
     c = db()
     try:
-        # 反代实例（代理对外统一 OpenAI 协议，协议转换在代理内部完成）
+        # 1. 注册凭据（最高优先）
         for r in c.execute(
-                "SELECT id,port,upstream,protocols FROM instances "
-                "WHERE status='running'"):
-            out.append({
-                "id": f"inst:{r['id']}",
-                "type": "instance",
-                "name": f"inst{r['id']}:{r['port']}",
-                "base": f"http://127.0.0.1:{r['port']}/v1",
-                "api_key": STATE["key"],
-                "protocol": "openai",
-            })
-        # 注册凭据（有 key 的）
-        for r in c.execute(
-                "SELECT c.id,c.platform,c.api_key,e.api_base FROM credentials c "
-                "LEFT JOIN endpoints e ON e.id=c.endpoint_id "
-                "WHERE c.status='active' AND c.api_key IS NOT NULL AND c.api_key!='' "
-                "AND e.api_base IS NOT NULL AND e.api_base!=''"):
+                "SELECT c.id,c.platform,c.api_key,c.meta,e.api_base,e.url "
+                "FROM credentials c LEFT JOIN endpoints e ON e.id=c.endpoint_id "
+                "WHERE c.status='active' AND c.api_key IS NOT NULL "
+                "AND c.api_key!=''"):
+            base = (r["api_base"] or r["url"] or ("https://" + str(r["platform"]))) \
+                .rstrip("/")
+            meta = {}
+            try:
+                meta = json.loads(r["meta"] or "{}")
+            except Exception:
+                pass
+            base = (meta.get("base") or base).rstrip("/")
+            if not base.startswith("http"):
+                base = "https://" + base
             out.append({
                 "id": f"cred:{r['id']}",
+                "channel": _channel_name(r["platform"] or base),
                 "type": "credential",
-                "name": str(r["platform"]),
-                "base": r["api_base"].rstrip("/") + "/v1"
-                if not r["api_base"].rstrip("/").endswith("/v1") else r["api_base"].rstrip("/"),
+                "base": base,
                 "api_key": r["api_key"],
                 "protocol": "openai",
+                "priority": 100,
             })
-        # 无鉴权端点（排除已有反代实例覆盖的，避免同一上游重复进池）
+
+        # 2. 无鉴权端点
         covered = {r["endpoint_id"] for r in c.execute(
             "SELECT endpoint_id FROM instances WHERE status='running' "
             "AND endpoint_id IS NOT NULL")}
         for r in c.execute(
-                "SELECT id,api_base,meta FROM endpoints "
+                "SELECT id,api_base,url,meta FROM endpoints "
                 "WHERE status='alive' AND auth='none' "
                 "AND api_base IS NOT NULL AND api_base!=''"):
             if r["id"] in covered:
@@ -120,47 +124,74 @@ def discover() -> list[dict]:
             except Exception:
                 pass
             proto = meta.get("protocol") or "openai"
-            base = r["api_base"].rstrip("/")
+            base = (r["api_base"] or r["url"]).rstrip("/")
             out.append({
                 "id": f"ep:{r['id']}",
+                "channel": _channel_name(base),
                 "type": "endpoint",
-                "name": base.split("//")[-1][:40],
                 "base": base,
                 "api_key": "",
                 "protocol": proto,
+                "priority": 50,
             })
+
+        # 3. 反代实例（兼容期保留）
+        for r in c.execute(
+                "SELECT id,port,upstream FROM instances WHERE status='running'"):
+            out.append({
+                "id": f"inst:{r['id']}",
+                "channel": _channel_name(r["upstream"] or f"inst{r['id']}"),
+                "type": "instance",
+                "base": f"http://127.0.0.1:{r['port']}",
+                "api_key": STATE["key"],
+                "protocol": "openai",
+                "priority": 30,
+            })
+
+        # 渠道名去重（同 channel 多上游加序号）
+        seen: dict[str, int] = {}
+        for u in out:
+            ch = u["channel"]
+            seen[ch] = seen.get(ch, 0) + 1
+            if seen[ch] > 1:
+                u["channel"] = f"{ch}-{seen[ch]}"
     finally:
         c.close()
     return out
 
 
-def refresh_models(up: dict) -> list[str]:
-    """拉一个上游的模型列表。"""
-    headers = {"User-Agent": UA, "Accept": "application/json"}
-    if up.get("api_key"):
-        headers["Authorization"] = f"Bearer {up['api_key']}"
+def _chat_url(u: dict) -> str:
+    b = u["base"].rstrip("/")
+    if u["protocol"] == "ollama" and u["type"] != "instance":
+        return b + "/api/chat"
+    return b + "/chat/completions" if b.endswith("/v1") else b + "/v1/chat/completions"
+
+
+def refresh_models(u: dict) -> list[str]:
+    headers = {**UA, "Accept": "application/json"}
+    if u.get("api_key"):
+        headers["Authorization"] = f"Bearer {u['api_key']}"
     try:
-        if up["protocol"] == "ollama":
-            r = requests.get(up["base"].rstrip("/") + "/api/tags",
-                             timeout=15, headers=headers)
+        if u["protocol"] == "ollama" and u["type"] != "instance":
+            r = requests.get(u["base"].rstrip("/") + "/api/tags", timeout=15,
+                             headers=headers)
             if r.status_code == 200:
                 return [m.get("name") for m in (r.json().get("models") or [])
                         if m.get("name")]
-        else:
-            base = up["base"]
-            if not base.endswith("/v1"):
-                base += "/v1"
-            r = requests.get(base + "/models", timeout=15, headers=headers)
-            if r.status_code == 200:
-                d = r.json()
-                return [m.get("id") for m in (d.get("data") or []) if m.get("id")]
+            return []
+        base = u["base"].rstrip("/")
+        if not base.endswith("/v1"):
+            base += "/v1"
+        r = requests.get(base + "/models", timeout=15, headers=headers)
+        if r.status_code == 200:
+            d = r.json()
+            return [m.get("id") for m in (d.get("data") or []) if m.get("id")]
     except Exception:
         pass
     return []
 
 
 def sync_upstreams() -> int:
-    """重新发现上游 + 保留旧健康分。"""
     global UPSTREAMS
     found = discover()
     with _lock:
@@ -178,7 +209,6 @@ def sync_upstreams() -> int:
 
 
 def health_check() -> dict:
-    """对所有上游拉模型。拉到 = 健康。"""
     with _lock:
         ups = list(UPSTREAMS.values())
     ok = bad = 0
@@ -187,7 +217,7 @@ def health_check() -> dict:
         with _lock:
             if models:
                 u["models"] = models
-                u["score"] = max(u.get("score", 0), 1) + 1
+                u["score"] = (u.get("score", 0) + 2)
                 u["last_ok"] = time.strftime("%H:%M:%S")
                 ok += 1
             else:
@@ -197,24 +227,44 @@ def health_check() -> dict:
     return {"ok": ok, "bad": bad, "total": len(ups)}
 
 
-def _ranked() -> list[dict]:
-    with _lock:
-        return sorted(UPSTREAMS.values(), key=lambda u: -u.get("score", 0))
-
-
-def _candidates_for(model: str) -> list[dict]:
-    """有该模型的优先，然后按分数。"""
-    ranked = _ranked()
-    have = [u for u in ranked if model in (u.get("models") or [])]
-    return have + [u for u in ranked if u not in have]
-
-
 def _mark(u: dict, ok: bool) -> None:
     with _lock:
         u["score"] = (u.get("score", 0) + 1) if ok else (u.get("score", 0) - 3)
-        u["last_ok"] = time.strftime("%H:%M:%S") if ok else u.get("last_ok")
-        if not ok:
+        if ok:
+            u["last_ok"] = time.strftime("%H:%M:%S")
+        else:
             u["last_err"] = time.strftime("%H:%M:%S")
+
+
+# ---------------- 路由 ----------------
+def _parse_model(model: str) -> tuple[str, str]:
+    """拆 '渠道/模型' → (渠道, 模型)。无前缀返回 ('', model)。"""
+    if "/" in model:
+        ch, real = model.split("/", 1)
+        return ch, real
+    return "", model
+
+
+def _candidates(model: str) -> list[tuple[dict, str]]:
+    """返回 [(upstream, 真实模型名)] 候选列表，按优先级+健康分。"""
+    ch, real = _parse_model(model)
+    with _lock:
+        ups = list(UPSTREAMS.values())
+    out = []
+    for u in ups:
+        if not (u.get("models") or []):
+            continue
+        if ch and u["channel"] != ch:
+            continue
+        if real in u["models"]:
+            out.append((u, real))
+    if not out and not ch:
+        # 无前缀且全局没有：允许没有模型列表的渠道试透传
+        for u in ups:
+            out.append((u, real))
+    out.sort(key=lambda x: (-(x[0].get("priority", 0)),
+                            -x[0].get("score", 0)))
+    return out[:8]
 
 
 # ---------------- App ----------------
@@ -237,6 +287,7 @@ def health():
         "ok": True, "port": STATE["port"],
         "uptime_s": round(time.time() - STATE["started"]),
         "upstreams": len(ups),
+        "channels": len({u["channel"] for u in ups}),
         "healthy": sum(1 for u in ups if (u.get("models") or [])),
         "models_total": sum(len(u.get("models") or []) for u in ups),
         "stats": dict(STATE["stats"]),
@@ -247,16 +298,18 @@ def health():
 def models(authorization: str | None = Header(None),
            x_api_key: str | None = Header(None)):
     _check(authorization, x_api_key)
-    seen: dict[str, set] = {}
     with _lock:
         ups = list(UPSTREAMS.values())
+    out = []
     for u in ups:
         for m in (u.get("models") or []):
-            seen.setdefault(m, set()).add(u["name"])
-    return {"object": "list", "data": [
-        {"id": m, "object": "model", "created": 0,
-         "owned_by": ",".join(sorted(seen[m]))[:60]} for m in sorted(seen)
-    ]}
+            out.append({
+                "id": f"{u['channel']}/{m}",
+                "object": "model", "created": 0,
+                "owned_by": u["channel"],
+            })
+    out.sort(key=lambda x: x["id"])
+    return {"object": "list", "data": out}
 
 
 @app.get("/admin/upstreams")
@@ -267,6 +320,8 @@ def admin_upstreams(authorization: str | None = Header(None),
         ups = [dict(u) for u in UPSTREAMS.values()]
     for u in ups:
         u["model_count"] = len(u.get("models") or [])
+        u["sample_models"] = (u.get("models") or [])[:6]
+        u.pop("api_key", None)
     return {"items": sorted(ups, key=lambda x: -x.get("score", 0))}
 
 
@@ -279,47 +334,86 @@ def admin_refresh(authorization: str | None = Header(None),
     return {"ok": True, "upstreams": n, "health": h}
 
 
-def _forward_chat(body: dict, model: str):
-    """逐个候选试。返回 (response, upstream_name) 或抛出。"""
-    cands = _candidates_for(model)[:6]
+def _forward(body: dict, model: str):
+    cands = _candidates(model)
     if not cands:
         raise HTTPException(502, f"无可用上游（model={model}）")
     last_err = ""
-    for u in cands:
-        if u["protocol"] == "ollama":
-            url = u["base"].rstrip("/") + "/v1/chat/completions"
-        else:
-            base = u["base"]
-            url = base.rstrip("/") + "/chat/completions" \
-                if base.rstrip("/").endswith("/v1") \
-                else base.rstrip("/") + "/v1/chat/completions"
-        headers = {"User-Agent": UA, "Content-Type": "application/json"}
-        if u["api_key"]:
+    for u, real_model in cands:
+        payload = dict(body)
+        payload["model"] = real_model
+        url = _chat_url(u)
+        is_ollama = u["protocol"] == "ollama" and u["type"] != "instance"
+        if is_ollama:
+            payload["stream"] = False
+            payload.setdefault("options", {})
+            if "max_tokens" in payload:
+                payload["options"]["num_predict"] = payload.pop("max_tokens")
+            if "temperature" in payload:
+                payload["options"]["temperature"] = payload.pop("temperature")
+        headers = {**UA, "Content-Type": "application/json"}
+        if u.get("api_key"):
             headers["Authorization"] = f"Bearer {u['api_key']}"
         try:
-            r = requests.post(url, json=body, timeout=180,
+            r = requests.post(url, json=payload, timeout=180,
                               headers=headers, verify=False)
             if r.status_code == 200:
                 d = r.json()
-                content = ""
-                try:
-                    content = d["choices"][0]["message"]["content"] or ""
-                except Exception:
-                    pass
-                if str(content).strip() or not body.get("stream"):
-                    _mark(u, True)
-                    usage = d.get("usage") or {}
-                    STATE["stats"]["tokens_in"] += int(usage.get("prompt_tokens") or 0)
-                    STATE["stats"]["tokens_out"] += int(usage.get("completion_tokens") or 0)
-                    return d, u["name"]
-                last_err = f"{u['name']}: 空回复"
-                _mark(u, False)
+                if is_ollama:
+                    # Ollama /api/chat -> OpenAI 格式
+                    msg = d.get("message") or {}
+                    content = msg.get("content") or d.get("response") or ""
+                    pin = int(d.get("prompt_eval_count") or 0)
+                    pout = int(d.get("eval_count") or 0)
+                    STATE["stats"]["tokens_in"] += pin
+                    STATE["stats"]["tokens_out"] += pout
+                    d = {
+                        "id": f"chatcmpl-wh-{int(time.time()*1000)}",
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": f"{u['channel']}/{real_model}",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant",
+                                        "content": str(content)},
+                            "finish_reason": d.get("done_reason") or "stop",
+                        }],
+                        "usage": {"prompt_tokens": pin,
+                                  "completion_tokens": pout,
+                                  "total_tokens": pin + pout},
+                        "_wh_upstream": u["id"],
+                    }
+                    if str(content).strip() or not body.get("stream"):
+                        _mark(u, True)
+                        return d, u
+                    last_err = f"{u['channel']}: 空回复"
+                    _mark(u, False)
+                    STATE["stats"]["failovers"] += 1
+                else:
+                    content = ""
+                    try:
+                        content = d["choices"][0]["message"]["content"] or ""
+                    except Exception:
+                        pass
+                    if str(content).strip() or not body.get("stream"):
+                        _mark(u, True)
+                        usage = d.get("usage") or {}
+                        STATE["stats"]["tokens_in"] += int(usage.get("prompt_tokens") or 0)
+                        STATE["stats"]["tokens_out"] += int(usage.get("completion_tokens") or 0)
+                        d["model"] = f"{u['channel']}/{real_model}"
+                        d["_wh_upstream"] = u["id"]
+                        return d, u
+                    last_err = f"{u['channel']}: 空回复"
+                    _mark(u, False)
+                    STATE["stats"]["failovers"] += 1
             else:
-                last_err = f"{u['name']}: {r.status_code}"
+                last_err = f"{u['channel']}: HTTP {r.status_code}"
                 _mark(u, False)
+                STATE["stats"]["failovers"] += 1
         except Exception as e:
-            last_err = f"{u['name']}: {type(e).__name__}"
+            last_err = f"{u['channel']}: {type(e).__name__}"
             _mark(u, False)
+            STATE["stats"]["failovers"] += 1
     raise HTTPException(502, f"全部上游失败: {last_err}")
 
 
@@ -334,9 +428,7 @@ async def chat_completions(request: Request,
     if body.get("stream"):
         return _stream(body, model)
     try:
-        d, name = _forward_chat(body, model)
-        d.setdefault("model", model)
-        d["_wh_upstream"] = name
+        d, u = _forward(body, model)
         return JSONResponse(d)
     except HTTPException:
         STATE["stats"]["errors"] += 1
@@ -344,37 +436,40 @@ async def chat_completions(request: Request,
 
 
 def _stream(body: dict, model: str):
-    cands = _candidates_for(model)[:6]
-    if not cands:
-        return JSONResponse({"error": {"message": f"无可用上游（{model}）"}},
-                            status_code=502)
-    body = dict(body)
-    body["stream"] = True
+    cands = _candidates(model)
 
     def gen():
-        tried = 0
-        for u in cands:
-            tried += 1
-            if u["protocol"] == "ollama":
-                url = u["base"].rstrip("/") + "/v1/chat/completions"
-            else:
-                base = u["base"]
-                url = base.rstrip("/") + "/chat/completions" \
-                    if base.rstrip("/").endswith("/v1") \
-                    else base.rstrip("/") + "/v1/chat/completions"
-            headers = {"User-Agent": UA, "Content-Type": "application/json"}
-            if u["api_key"]:
+        got_any = False
+        for u, real_model in cands:
+            payload = dict(body)
+            payload["model"] = real_model
+            payload["stream"] = True
+            headers = {**UA, "Content-Type": "application/json"}
+            if u.get("api_key"):
                 headers["Authorization"] = f"Bearer {u['api_key']}"
             got = False
             try:
-                with requests.post(url, json=body, timeout=300, stream=True,
-                                   headers=headers, verify=False) as r:
+                with requests.post(_chat_url(u), json=payload, timeout=300,
+                                   stream=True, headers=headers,
+                                   verify=False) as r:
                     if r.status_code != 200:
                         _mark(u, False)
                         continue
                     for chunk in r.iter_lines(chunk_size=1024):
                         if chunk:
                             got = True
+                            got_any = True
+                            # 把 chunk 里的 model 字段改成渠道前缀
+                            try:
+                                s = chunk.decode("utf-8", "replace")
+                                if s.startswith("data:") and "[DONE]" not in s:
+                                    d = json.loads(s[5:])
+                                    d["model"] = f"{u['channel']}/{real_model}"
+                                    yield ("data: " + json.dumps(d, ensure_ascii=False)
+                                           + "\n\n").encode()
+                                    continue
+                            except Exception:
+                                pass
                             yield chunk + b"\n\n"
                     _mark(u, True)
                     if got:
@@ -382,13 +477,13 @@ def _stream(body: dict, model: str):
             except Exception:
                 _mark(u, False)
                 continue
-        yield (b"data: " + json.dumps(
-            {"error": {"message": "全部上游失败"}}).encode() + b"\n\n")
+        if not got_any:
+            yield (b"data: " + json.dumps(
+                {"error": {"message": "全部上游失败"}}).encode() + b"\n\n")
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
-# ---------------- 后台循环 ----------------
 def _bg_loop(interval: int):
     while True:
         try:
@@ -405,14 +500,13 @@ def main():
     p.add_argument("--key", default="727828mkW!")
     p.add_argument("--check-interval", type=int, default=300)
     a = p.parse_args()
-
     STATE["key"] = a.key
     STATE["port"] = a.port
-
     sync_upstreams()
     health_check()
     threading.Thread(target=_bg_loop, args=(a.check_interval,), daemon=True).start()
-    print(f"[gateway] :{a.port} · {len(UPSTREAMS)} upstreams", flush=True)
+    print(f"[gateway] :{a.port} · {len(UPSTREAMS)} upstreams · "
+          f"{len({u['channel'] for u in UPSTREAMS.values()})} channels", flush=True)
     uvicorn.run(app, host="0.0.0.0", port=a.port, log_level="warning")
 
 

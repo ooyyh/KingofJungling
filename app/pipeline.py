@@ -313,7 +313,7 @@ class Pipeline:
         if started:
             self.stats["auto_instances"] = started
 
-    # ---------- ⑩ 自动注册（register_flow 端点 → 账号/key） ----------
+    # ---------- ⑩ 自动注册（识别站点 → 自动建号拿 key） ----------
     def stage_register(self) -> list[dict]:
         stage = "register"
         rc = self.cfg.get("auto_register") or {}
@@ -321,81 +321,96 @@ class Pipeline:
             self.stats["registered"] = 0
             return []
 
-        from .registrar import Registrar, find_recipe, load_recipes
-        recipes = load_recipes()
-        if not recipes:
-            self.log("无注册配方，跳过自动注册", "warn", stage)
-            self.stats["registered"] = 0
-            return []
+        from .auto_registrar import AutoRegistrar
+        ar = AutoRegistrar(self.cfg, self.db)
 
         max_new = int(rc.get("max_per_day", 5))
-        candidates = self.db.query(
-            "SELECT id,url,api_base,kind,meta FROM endpoints "
-            "WHERE (kind='register_flow' OR auth='signup') "
-            "AND COALESCE(registered,0)=0 AND status!='dead' "
-            "ORDER BY score DESC LIMIT ?", (max_new * 3,))
+        # auto_register 是新加的高分 kind；兼容老数据里的 register_flow
+        rows = self.db.query(
+            "SELECT id,url,api_base,kind,meta,COALESCE(registered,0) reg "
+            "FROM endpoints "
+            "WHERE kind IN ('auto_register','register_flow') AND reg=0 "
+            "AND status!='dead' ORDER BY score DESC")
+        # auto_register 优先
+        rows.sort(key=lambda r: 0 if r["kind"] == "auto_register" else 1)
+        candidates = rows[:max_new * 2]
         self.log(f"注册候选 {len(candidates)} 个（今日上限 {max_new}）", "info", stage)
 
-        reg = Registrar(self.cfg.get("register") or {})
         made: list[dict] = []
+        tried: set[int] = set()
         for ep in candidates:
             if len(made) >= max_new:
                 break
-            recipe = find_recipe(ep["url"], recipes)
-            if not recipe:
+            url = ep.get("url") or ep.get("api_base")
+            if not url or ep["id"] in tried:
                 continue
-            self.log(f"尝试注册 {ep['url']}（配方 {recipe.get('_file')}）", "info", stage)
+            tried.add(ep["id"])
+            self.log(f"尝试注册 {url}", "info", stage)
             try:
-                out = reg.run(recipe)
+                out = ar.register(url, on_log=lambda m: self.log(m, "info", stage))
             except Exception as e:
-                self.log(f"注册异常 {ep['url']}: {e}", "error", stage)
-                continue
+                self.log(f"注册异常 {url}: {e}", "error", stage)
+                out = {"ok": False, "error": str(e)}
 
-            if out.get("ok"):
-                key = out.get("key") or out.get("token") or ""
-                platform = (ep["url"] or "").split("//")[-1].split("/")[0]
+            platform = (url or "").split("//")[-1].split("/")[0]
+            if out.get("ok") and (out.get("api_key") or out.get("cookies")):
+                key = out.get("api_key") or ""
+                test = out.get("test") or {}
+                models = test.get("model_list") or []
                 self.db.upsert("credentials", {
                     "endpoint_id": ep["id"],
                     "platform": platform,
                     "email": out.get("email"),
                     "password": out.get("password"),
                     "api_key": key,
-                    "cookies": json.dumps(out.get("cookies") or {}, ensure_ascii=False),
-                    "status": "active" if key else "unknown",
+                    "cookies": json.dumps(out.get("cookies") or {},
+                                           ensure_ascii=False),
+                    "quota": f"{test.get('models', 0)} 模型"
+                             + (f" · ctx {test.get('ctx_tokens')}" if test.get("ctx_tokens") else ""),
+                    "quota_num": test.get("ctx_tokens"),
+                    "status": "active" if (key and test.get("chat_ok")) else
+                              ("unknown" if key else "unknown"),
                     "source": "auto",
-                    "recipe": recipe.get("_file"),
+                    "recipe": out.get("mode"),
                     "checked_at": now(),
                     "created_at": now(),
-                    "meta": json.dumps({"steps": out.get("step")},
-                                       ensure_ascii=False),
+                    "meta": json.dumps({
+                        "base": out.get("base") or url,
+                        "models": models[:80],
+                        "chat_ok": test.get("chat_ok"),
+                        "chat_ms": test.get("chat_ms"),
+                        "ctx_tokens": test.get("ctx_tokens"),
+                        "protocol": "openai",
+                    }, ensure_ascii=False),
                 }, ["platform", "email"])
                 self.db.execute(
                     "UPDATE endpoints SET registered=1, registered_at=?, auth=?, "
-                    "status='alive', last_ok=? WHERE id=?",
-                    (now(), "apikey" if key else "session", now(), ep["id"]))
-                made.append(dict(out))
-                self.log(f"✅ 注册成功 {platform} {out.get('email')}", "info", stage)
-
-                # 有 key 就立即验证
-                if key and recipe.get("verify"):
-                    v = reg.verify(recipe, out)
-                    if v.get("ok"):
-                        self.log(f"凭据验证通过 {platform}", "info", stage)
-                        self.db.execute(
-                            "UPDATE credentials SET status='active' WHERE platform=? AND email=?",
-                            (platform, out.get("email")))
-                    else:
-                        self.log(f"凭据验证失败 {platform}: {v.get('error') or v.get('status')}",
-                                 "warn", stage)
-                        self.db.execute(
-                            "UPDATE credentials SET status='unknown', meta=? "
-                            "WHERE platform=? AND email=?",
-                            (json.dumps({"verify": str(v)[:500]}, ensure_ascii=False),
-                             platform, out.get("email")))
+                    "status='alive', api_base=?, last_ok=?, models=? WHERE id=?",
+                    (now(), "apikey" if key else "session",
+                     out.get("base") or url, now(),
+                     json.dumps(models[:80], ensure_ascii=False), ep["id"]))
+                made.append({k: v for k, v in out.items()
+                             if k not in ("cookies",)})
+                self.log(
+                    f"✅ 注册成功 {platform} key={'有' if key else '无'}"
+                    f" · {test.get('models', 0)} 模型"
+                    f" · 对话{'通' if test.get('chat_ok') else '未过'}"
+                    + (f" · ctx~{test.get('ctx_tokens')}" if test.get("ctx_tokens") else ""),
+                    "info", stage)
+                # 刷新网关，让新凭据立刻入池（同端口 :2399）
+                try:
+                    import requests as _rq
+                    _rq.post("http://127.0.0.1:2399/admin/refresh", timeout=60,
+                             headers={"Authorization": "Bearer " +
+                                      ((self.cfg.get("gateway") or {}).get("api_key")
+                                       or "727828mkW!")})
+                    self.log(f"网关已刷新，{platform} 已入池（渠道前缀模型）",
+                             "info", stage)
+                except Exception:
+                    pass
             else:
-                self.log(f"注册失败 {ep['url']} @{out.get('step')}: {out.get('error')}",
-                         "warn", stage)
-                # 标记已试，避免每天重复撞同一个死配方
+                err = (out.get("error") or out.get("step") or "未知")[:150]
+                self.log(f"注册失败 {url}: {err}", "warn", stage)
                 self.db.execute(
                     "UPDATE endpoints SET registered=-1, registered_at=? WHERE id=?",
                     (now(), ep["id"]))
@@ -403,6 +418,20 @@ class Pipeline:
         self.stats["registered"] = len(made)
         self.stats["register_ok"] = len(made)
         return made
+
+    def _instance_for_credential(self, platform: str, out: dict) -> None:
+        """注册拿到 key 的站，直接当网关上游用（无需本地反代）。"""
+        # 网关 discover 会从 credentials 表自动捞 active 且有 key 的
+        # 这里只需要保证 api_base 正确写进 endpoints
+        try:
+            import requests as _rq
+            _rq.post("http://127.0.0.1:2399/admin/refresh", timeout=30,
+                     headers={"Authorization": "Bearer " +
+                              ((self.cfg.get("gateway") or {}).get("api_key")
+                               or "727828mkW!")})
+            self.log(f"网关已刷新，{platform} 上游已入池", "info", "register")
+        except Exception:
+            pass
 
     # ---------- ⑪ 保活巡检（端点复测 + 凭据余额 + 实例拉活） ----------
     def stage_reap(self) -> dict:

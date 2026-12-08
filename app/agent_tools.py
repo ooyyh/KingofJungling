@@ -462,25 +462,24 @@ def register(ctx: dict) -> None:
         pl.cfg = get_cfg()
         return {"ok": True, "result": pl.stage_reap()}
 
-    @tool("register_endpoint", "对 register_flow 端点跑注册配方自动建号",
-          {"endpoint_id": "端点 id", "dry_run": "true 只检查不执行"})
-    def _register_endpoint(endpoint_id: int = 0, dry_run: bool = False):
-        from .registrar import Registrar, find_recipe, load_recipes
-        ep = db.one("SELECT * FROM endpoints WHERE id=?", (int(endpoint_id),))
-        if not ep:
-            return {"ok": False, "error": "端点不存在"}
-        recipes = load_recipes()
-        recipe = find_recipe(ep["url"], recipes)
-        if not recipe:
-            return {"ok": False, "error": f"无匹配配方，已知 {[r.get('_file') for r in recipes]}"}
-        reg = Registrar(get_cfg().get("register") or {})
-        if dry_run:
-            return {"ok": True, "recipe": recipe.get("_file"),
-                    "steps": len(recipe.get("steps") or []),
-                    "mail": reg.mail.available(),
-                    "captcha": reg.captcha.available()}
-        out = reg.run(recipe)
-        return {"ok": bool(out.get("ok")), "result": dict(out)}
+    @tool("register_endpoint", "对端点自动注册建号拿 key（自动识别站点类型，无需配方）",
+          {"endpoint_id": "端点 id", "url": "直接给 URL 也行"})
+    def _register_endpoint(endpoint_id: int = 0, url: str = ""):
+        from .auto_registrar import AutoRegistrar
+        target = url
+        if not target and endpoint_id:
+            ep = db.one("SELECT * FROM endpoints WHERE id=?", (int(endpoint_id),))
+            if not ep:
+                return {"ok": False, "error": "端点不存在"}
+            target = ep.get("api_base") or ep["url"]
+        if not target:
+            return {"ok": False, "error": "要 endpoint_id 或 url"}
+        logs = []
+        ar = AutoRegistrar(get_cfg(), db)
+        out = ar.register(target, on_log=logs.append)
+        out = {k: v for k, v in out.items() if k != "cookies"}
+        out["logs"] = logs
+        return out
 
     @tool("mail_create", "开一个临时邮箱（测试邮箱池）", {"provider": "auto/1secmail/mail.tm/temp.tf"})
     def _mail_create(provider: str = "auto"):

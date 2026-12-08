@@ -500,6 +500,57 @@ rules:
             - body: "register"
             - body: "注册"
 
+  # ========== 自动注册机高优先目标（无图形验证码，纯邮箱码）==========
+  - id: ciyuanx_like
+    kind: auto_register
+    score: 95
+    evidence: CiYuanX 系 API 网关（邮箱码注册，无图形验证码，可全自动）
+    match:
+      any:
+        - body: "/api/auth/register/code"
+        - body: "api/auth/register"
+        - title: "ciyuanx"
+        - body: "词元"
+
+  - id: new_api_panel_open
+    kind: auto_register
+    score: 88
+    evidence: New API 面板（可注册，多数送免费额度）
+    match:
+      all:
+        - any:
+            - body: "new-api"
+            - body: "one-api"
+            - title: "new api"
+            - title: "one api"
+            - title: "api 网关"
+        - any:
+            - body: "注册"
+            - body: "register"
+            - body: "sign up"
+
+  - id: llm_gateway_with_free
+    kind: auto_register
+    score: 82
+    evidence: LLM 网关站（含免费/试用字样，注册型）
+    match:
+      all:
+        - any:
+            - title: "api"
+            - body: "api 网关"
+            - body: "unified api"
+            - body: "one key"
+            - body: "一个密钥"
+        - any:
+            - body: "免费"
+            - body: "free"
+            - body: "试用"
+            - body: "trial"
+        - any:
+            - body: "注册"
+            - body: "register"
+            - body: "sign up"
+
   - id: trial_platform
     kind: register_flow
     score: 70
