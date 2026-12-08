@@ -1583,7 +1583,7 @@ async function renderRegister(root) {
   root.innerHTML = `
   <div class="grid grid-4" style="margin-bottom:16px">
     <div class="metric"><div class="metric-label">待注册</div>
-      <div class="metric-value">${q.items.filter(x => !x.registered).length}</div></div>
+      <div class="metric-value">${q.items.filter(x => !x.registered && !x.tried).length}</div></div>
     <div class="metric"><div class="metric-label">已注册</div>
       <div class="metric-value">${q.items.filter(x => x.registered).length}</div></div>
     <div class="metric"><div class="metric-label">邮箱通道</div>

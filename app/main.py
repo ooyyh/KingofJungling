@@ -1043,7 +1043,8 @@ def register_queue(limit: int = 100, _=Depends(auth)):
     rows = db.query(
         "SELECT e.id, e.url, e.kind, e.status, e.registered, e.meta, e.last_checked "
         "FROM endpoints e "
-        "WHERE e.kind IN ('register_flow','auto_register') OR e.auth='signup' "
+        "WHERE (e.kind IN ('register_flow','auto_register') OR e.auth='signup') "
+        "AND e.status NOT IN ('dead','dead_marketing') "
         "ORDER BY e.score DESC LIMIT ?", (limit,))
     # 附带已有凭据
     creds = db.query(
@@ -1061,6 +1062,7 @@ def register_queue(limit: int = 100, _=Depends(auth)):
             "status": r["status"],
             "registered": r["registered"] == 1,
             "tried": r["registered"] == -1,
+            "reg_mode": m.get("reg_mode") or m.get("mode"),
             "email": m.get("email") if m.get("email")
                      else next((c["email"] for c in creds
                                 if c["platform"] in (r["url"] or "")), None),
