@@ -355,6 +355,31 @@ class Pipeline:
             platform = (url or "").split("//")[-1].split("/")[0]
             if out.get("ok") and (out.get("api_key") or out.get("cookies")):
                 key = out.get("api_key") or ""
+
+                # ---- 额度类型判定 ----
+                QUOTA_TYPE_HINTS = [
+                    (r"每日|每天|daily|per\s*day|24\s*h", "periodic", "daily"),
+                    (r"每周|weekly|per\s*week", "periodic", "weekly"),
+                    (r"每月|monthly|per\s*month|月度", "periodic", "monthly"),
+                ]
+
+                def _guess_quota_type(text: str) -> tuple[str, str]:
+                    low = (text or "").lower()
+                    import re as _re
+                    for pat, qt, rp in QUOTA_TYPE_HINTS:
+                        if _re.search(pat, low):
+                            return qt, rp
+                    return "one_time", ""
+
+                site_text = (out.get("test") or {}).get("site_text") or ""
+                quota_type, reset_period = _guess_quota_type(site_text)
+                if quota_type == "periodic":
+                    names = {"daily": "每日重置", "weekly": "每周重置",
+                             "monthly": "每月重置"}
+                    quota_note = f"周期性额度（{names.get(reset_period, reset_period)}）"
+                else:
+                    quota_note = "一次性额度（用完自动补号）"
+
                 test = out.get("test") or {}
                 models = test.get("model_list") or []
                 self.db.upsert("credentials", {
@@ -368,6 +393,9 @@ class Pipeline:
                     "quota": f"{test.get('models', 0)} 模型"
                              + (f" · ctx {test.get('ctx_tokens')}" if test.get("ctx_tokens") else ""),
                     "quota_num": test.get("ctx_tokens"),
+                    "quota_type": quota_type,
+                    "reset_period": reset_period or None,
+                    "note": quota_note,
                     "status": "active" if (key and test.get("chat_ok")) else
                               ("unknown" if key else "unknown"),
                     "source": "auto",
@@ -381,6 +409,7 @@ class Pipeline:
                         "chat_ms": test.get("chat_ms"),
                         "ctx_tokens": test.get("ctx_tokens"),
                         "protocol": "openai",
+                        "quota_type": quota_type,
                     }, ensure_ascii=False),
                 }, ["platform", "email"])
                 self.db.execute(
@@ -501,6 +530,7 @@ class Pipeline:
 
         # 3. 凭据有效性（有 key 的调 /v1/models）
         cred_ok = cred_bad = 0
+        exhausted: list[dict] = []
         for cr in self.db.query(
                 "SELECT c.id,c.api_key,c.platform,e.api_base FROM credentials c "
                 "LEFT JOIN endpoints e ON e.id=c.endpoint_id "
@@ -524,12 +554,88 @@ class Pipeline:
                         "UPDATE credentials SET status='invalid', checked_at=? WHERE id=?",
                         (now(), cr["id"]))
                     self.log(f"凭据失效 {cr['platform']}", "warn", stage)
+                elif r.status_code in (402, 429):
+                    self.db.execute(
+                        "UPDATE credentials SET status='exhausted', checked_at=? WHERE id=?",
+                        (now(), cr["id"]))
+                    exhausted.append(dict(cr))
+                    self.log(f"凭据额度耗尽 {cr['platform']}（402/429）→ 待补号",
+                             "warn", stage)
                 else:
                     self.db.execute(
                         "UPDATE credentials SET status='unknown', checked_at=? WHERE id=?",
                         (now(), cr["id"]))
             except Exception:
                 pass
+
+        # 4. 额度耗尽自动补号
+        reup = 0
+        if exhausted:
+            rc2 = self.cfg.get("auto_register") or {}
+            if rc2.get("reup_on_exhausted", True):
+                self.log(f"{len(exhausted)} 个凭据额度耗尽，尝试自动补号", "info", stage)
+                from .auto_registrar import AutoRegistrar
+                ar = AutoRegistrar(self.cfg, self.db)
+                for cr in exhausted[:3]:
+                    platform = cr["platform"]
+                    ep = self.db.one(
+                        "SELECT url, api_base FROM endpoints WHERE url LIKE ? "
+                        "ORDER BY id DESC LIMIT 1", (f"%{platform}%",))
+                    target = (ep or {}).get("api_base") or \
+                             (ep or {}).get("url") or f"https://{platform}"
+                    try:
+                        out = ar.register(target,
+                                          on_log=lambda m: self.log(m, "info", stage))
+                        if out.get("ok") and out.get("api_key"):
+                            test = out.get("test") or {}
+                            site_text = (test.get("site_text") or "")
+                            qtype, rperiod = "one_time", ""
+                            import re as _re
+                            for pat, qt, rp in [
+                                (r"每日|每天|daily|per\s*day", "periodic", "daily"),
+                                (r"每周|weekly", "periodic", "weekly"),
+                                (r"每月|monthly", "periodic", "monthly"),
+                            ]:
+                                if _re.search(pat, site_text.lower()):
+                                    qtype, rperiod = qt, rp
+                                    break
+                            note = (f"周期性额度（{'每日' if rperiod == 'daily' else rperiod}重置）"
+                                    if qtype == "periodic" else "一次性额度（补号）")
+                            self.db.upsert("credentials", {
+                                "platform": platform,
+                                "email": out.get("email"),
+                                "password": out.get("password"),
+                                "api_key": out.get("api_key"),
+                                "quota": f"{test.get('models', 0)} 模型",
+                                "quota_num": test.get("ctx_tokens"),
+                                "quota_type": qtype,
+                                "reset_period": rperiod or None,
+                                "note": note,
+                                "status": "active",
+                                "source": "reup",
+                                "recipe": out.get("mode"),
+                                "checked_at": now(), "created_at": now(),
+                                "meta": json.dumps({"base": target,
+                                                    "models": (test.get("model_list") or [])[:80],
+                                                    "protocol": "openai",
+                                                    "quota_type": qtype},
+                                                   ensure_ascii=False),
+                            }, ["platform", "email"])
+                            reup += 1
+                            self.log(f"✅ 补号成功 {platform} {out.get('email')}",
+                                     "info", stage)
+                        else:
+                            self.log(f"补号失败 {platform}: {(out.get('error') or '')[:100]}",
+                                     "warn", stage)
+                    except Exception as e:
+                        self.log(f"补号异常 {platform}: {e}", "warn", stage)
+                try:
+                    requests.post("http://127.0.0.1:2399/admin/refresh", timeout=60,
+                                  headers={"Authorization": "Bearer " +
+                                           ((self.cfg.get("gateway") or {}).get("api_key")
+                                            or "727828mkW!")})
+                except Exception:
+                    pass
 
         out = {
             "instances_revived": revived,

@@ -590,12 +590,27 @@ class AutoRegistrar:
         return {"ok": bool(key), "email": box.address, "username": username,
                 "password": password, "api_key": key}
 
-    # ---------- 实测: 模型 + 对话 + 上下文 ----------
+    # ---------- 实测: 模型 + 对话 + 上下文 + 站点文案 ----------
     def _verify_key(self, out: dict, log: ProbeLog) -> dict:
         key = out.get("api_key")
         base = self.base
         H = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         test = {"models": 0, "chat_ok": False, "ctx_tokens": None}
+
+        # 0. 站点文案（判断额度类型: 每日重置/一次性）
+        try:
+            r = requests.get(base, timeout=15, verify=False, headers=UA)
+            test["site_text"] = (r.text or "")[:8000]
+        except Exception:
+            test["site_text"] = ""
+        # 用户中心页往往写着额度规则
+        try:
+            r = requests.get(base + "/dashboard", timeout=15, verify=False,
+                             headers={**UA, "Authorization": f"Bearer {key}"})
+            if r.status_code == 200:
+                test["site_text"] += (r.text or "")[:8000]
+        except Exception:
+            pass
 
         # 1. 模型
         try:

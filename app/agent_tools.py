@@ -392,13 +392,13 @@ def register(ctx: dict) -> None:
         res = n.send_markdown(text)
         return {"ok": any(r.get("ok") for r in res), "results": res}
 
-    @tool("list_credentials", "列出注册拿到的账号/凭据（平台/邮箱/key/余额/状态）",
-          {"status": "可选 active/invalid/unknown", "limit": "默认 30"},
+    @tool("list_credentials", "列出注册拿到的账号/凭据（平台/邮箱/key/额度类型/余额/状态）",
+          {"status": "可选 active/invalid/exhausted/unknown", "limit": "默认 30"},
           readonly=True)
     def _list_credentials(status: str = "", limit: int = 30):
-        sql = ("SELECT c.id,c.platform,c.email,c.quota,c.status,c.created_at,"
-               "c.checked_at,e.url AS endpoint_url FROM credentials c "
-               "LEFT JOIN endpoints e ON e.id=c.endpoint_id WHERE 1=1")
+        sql = ("SELECT c.id,c.platform,c.email,c.quota,c.quota_num,c.quota_type,"
+               "c.reset_period,c.note,c.status,c.created_at,c.checked_at "
+               "FROM credentials c WHERE 1=1")
         params: list[Any] = []
         if status:
             sql += " AND c.status=?"; params.append(status)
@@ -456,7 +456,19 @@ def register(ctx: dict) -> None:
         except Exception as e:
             return {"ok": False, "error": f"网关未运行: {type(e).__name__}"}
 
-    @tool("reap_now", "立即跑保活巡检（实例拉活 + 端点复测 + 凭据验证）", {})
+    @tool("set_credential_quota_type", "手动标注凭据额度类型",
+          {"credential_id": "凭据 id", "quota_type": "one_time/periodic/unlimited",
+           "reset_period": "可选 daily/weekly/monthly", "note": "可选备注"})
+    def _set_cred_qt(credential_id: int = 0, quota_type: str = "one_time",
+                     reset_period: str = "", note: str = ""):
+        if quota_type not in ("one_time", "periodic", "unlimited"):
+            return {"ok": False, "error": "quota_type 必须是 one_time/periodic/unlimited"}
+        db.execute(
+            "UPDATE credentials SET quota_type=?, reset_period=?, note=? WHERE id=?",
+            (quota_type, reset_period or None, note or None, int(credential_id)))
+        return {"ok": True}
+
+    @tool("reap_now", "立即跑保活巡检（实例拉活 + 端点复测 + 凭据验证 + 额度耗尽补号）", {})
     def _reap_now():
         pl = ctx["pipeline"]
         pl.cfg = get_cfg()

@@ -223,6 +223,8 @@ auto_register:
   enabled: true
   max_per_day: 5              # 每天最多注册新账号数（防风控）
   only_with_recipe: true      # 只有配方匹配的才自动跑
+  reup_on_exhausted: true     # 额度耗尽自动补号（巡检发现 402/429 时）
+  reup_max_per_run: 3         # 每轮巡检最多补几个号
 
 # ===== 聚合网关（单入口自动路由）=====
 gateway:
@@ -230,6 +232,12 @@ gateway:
   port: 2399
   api_key: "727828mkW!"
   check_interval: 300         # 上游健康检查间隔（秒）
+  # --- 智能调度 ---
+  sched:
+    hour_cap: 100000          # 单号每小时 tokens 上限（防打爆）
+    budget_default: 500000    # 单号总预算（无实测 quota 时）
+    budget_multiplier: 10     # 实测 quota_num × 此数 = 单号预算
+    quota_dead_cooldown: 600  # 402/429 后冷却(秒)
 
 # ===== 保活 =====
 runtime:

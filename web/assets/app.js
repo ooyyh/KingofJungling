@@ -1466,21 +1466,27 @@ async function renderRegister(root) {
       <button class="btn btn-sm" id="regRefresh">刷新</button>
     </div>
     <div class="table-wrap" style="max-height:400px">
-    <table><thead><tr><th>#</th><th>URL</th><th>类型</th><th>状态</th><th>邮箱</th><th>Key</th><th>操作</th></tr></thead><tbody>
+    <table><thead><tr><th>#</th><th>URL</th><th>类型</th><th>状态</th><th>邮箱</th><th>Key</th><th>额度类型</th><th>操作</th></tr></thead><tbody>
     ${q.items.length ? q.items.map(x => `<tr>
       <td class="mono">${x.id}</td>
-      <td class="mono" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.url)}</td>
+      <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.url)}</td>
       <td>${badge(x.kind, 'badge-accent')}</td>
       <td>${badge(x.status)}</td>
       <td class="mono" style="font-size:12px">${esc(x.email || '–')}</td>
       <td>${x.has_key ? badge('有', 'badge-ok') : '–'}</td>
+      <td>${x.quota_type
+        ? badge(x.quota_type === 'periodic' ? `周期·${x.reset_period || '?'}` :
+                x.quota_type === 'unlimited' ? '不限量' : '一次性',
+                x.quota_type === 'periodic' ? 'badge-accent' : '')
+        : '–'}
+        ${x.note ? `<div class="hint" style="font-size:10.5px">${esc(x.note)}</div>` : ''}</td>
       <td style="white-space:nowrap">
         <button class="btn btn-sm" onclick="regRun(${x.id})">注册</button>
         <button class="btn btn-sm btn-ghost" onclick="regDry(${x.id})">试跑</button>
       </td>
-    </tr>`).join('') : `<tr><td colspan="7"><div class="empty">
+    </tr>`).join('') : `<tr><td colspan="8"><div class="empty">
       <div class="empty-title">队列为空</div>
-      <div>跑一轮扫描后，register_flow 类型会自动进这里</div></div></td></tr>`}
+      <div>跑一轮扫描后，register_flow / auto_register 类型会自动进这里</div></div></td></tr>`}
     </tbody></table></div>
   </div>
 

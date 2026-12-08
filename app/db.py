@@ -235,6 +235,16 @@ class DB:
                     c.execute(f"ALTER TABLE endpoints ADD COLUMN {col} {ddl}")
         except Exception:
             pass
+        # v3 -> v4: credentials 加 quota_type / reset_period / note
+        try:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(credentials)").fetchall()}
+            for col, ddl in [("quota_type", "TEXT DEFAULT 'one_time'"),
+                             ("reset_period", "TEXT"),
+                             ("note", "TEXT")]:
+                if col not in cols:
+                    c.execute(f"ALTER TABLE credentials ADD COLUMN {col} {ddl}")
+        except Exception:
+            pass
         c.commit()
 
     # ---- helpers ----

@@ -968,19 +968,39 @@ def register_run(body: RegisterRun, _=Depends(auth)):
 @app.get("/api/register/queue")
 def register_queue(limit: int = 100, _=Depends(auth)):
     rows = db.query(
-        "SELECT id, url, kind, status, meta, last_checked FROM endpoints "
-        "WHERE kind='register_flow' OR auth='signup' ORDER BY score DESC LIMIT ?",
-        (limit,))
+        "SELECT e.id, e.url, e.kind, e.status, e.registered, e.meta, e.last_checked "
+        "FROM endpoints e "
+        "WHERE e.kind IN ('register_flow','auto_register') OR e.auth='signup' "
+        "ORDER BY e.score DESC LIMIT ?", (limit,))
+    # 附带已有凭据
+    creds = db.query(
+        "SELECT id,platform,email,quota,quota_num,quota_type,reset_period,note,"
+        "status,api_key IS NOT NULL AND api_key!='' AS has_key "
+        "FROM credentials ORDER BY id DESC LIMIT 50")
+    out = []
     for r in rows:
         try:
             m = json.loads(r.get("meta") or "{}")
         except Exception:
             m = {}
-        r["registered"] = bool(m.get("registered"))
-        r["email"] = m.get("email")
-        r["has_key"] = bool(m.get("key"))
-        r.pop("meta", None)
-    return {"items": rows}
+        out.append({
+            "id": r["id"], "url": r["url"], "kind": r["kind"],
+            "status": r["status"],
+            "registered": r["registered"] == 1,
+            "tried": r["registered"] == -1,
+            "email": m.get("email") if m.get("email")
+                     else next((c["email"] for c in creds
+                                if c["platform"] in (r["url"] or "")), None),
+            "has_key": any(c["has_key"] for c in creds
+                           if c["platform"] in (r["url"] or "")),
+            "quota_type": next((c["quota_type"] for c in creds
+                                if c["platform"] in (r["url"] or "")), None),
+            "reset_period": next((c["reset_period"] for c in creds
+                                  if c["platform"] in (r["url"] or "")), None),
+            "note": next((c["note"] for c in creds
+                          if c["platform"] in (r["url"] or "")), None),
+        })
+    return {"items": out, "credentials": creds}
 
 
 # ---------------- 反代实例 ----------------

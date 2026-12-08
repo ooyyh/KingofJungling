@@ -50,6 +50,8 @@ DB_PATH = ROOT / "data" / "wildhunt.db"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"}
 
+# 请求体里的智能调度权重
+# ============================================================
 STATE: dict[str, Any] = {"key": "", "port": 2399, "started": time.time(),
                          "stats": {"requests": 0, "errors": 0, "failovers": 0,
                                    "tokens_in": 0, "tokens_out": 0}}
@@ -57,6 +59,12 @@ STATE: dict[str, Any] = {"key": "", "port": 2399, "started": time.time(),
 # id -> {channel, type, base, api_key, protocol, score, models, ...}
 UPSTREAMS: dict[str, dict] = {}
 _lock = threading.Lock()
+
+# ---- 智能调度 ----
+# usage: {upstream_id: {tokens_in, tokens_out, requests, first_used, window_start, window_tokens}}
+USAGE: dict[str, dict] = {}
+USAGE_LOCK = threading.Lock()
+WINDOW_SEC = 3600   # 滑动窗口 1 小时
 
 
 def db() -> sqlite3.Connection:
@@ -84,7 +92,8 @@ def discover() -> list[dict]:
     try:
         # 1. 注册凭据（最高优先）
         for r in c.execute(
-                "SELECT c.id,c.platform,c.api_key,c.meta,e.api_base,e.url "
+                "SELECT c.id,c.platform,c.api_key,c.meta,c.quota_num,c.quota_type,"
+                "e.api_base,e.url "
                 "FROM credentials c LEFT JOIN endpoints e ON e.id=c.endpoint_id "
                 "WHERE c.status='active' AND c.api_key IS NOT NULL "
                 "AND c.api_key!=''"):
@@ -98,6 +107,7 @@ def discover() -> list[dict]:
             base = (meta.get("base") or base).rstrip("/")
             if not base.startswith("http"):
                 base = "https://" + base
+            qt = r["quota_type"] or meta.get("quota_type") or ""
             out.append({
                 "id": f"cred:{r['id']}",
                 "channel": _channel_name(r["platform"] or base),
@@ -106,6 +116,14 @@ def discover() -> list[dict]:
                 "api_key": r["api_key"],
                 "protocol": "openai",
                 "priority": 100,
+                "quota_num": r["quota_num"] or meta.get("ctx_tokens") or 0,
+                # quota_type:
+                #   one_time    一次性额度（用完就没）→ 预算制，省着用
+                #   periodic    周期性额度（每天/每月重置）→ 按窗口用，重置后回血
+                #   unlimited   不限量/无鉴权 → 不设预算
+                "quota_type": qt if qt in ("one_time", "periodic") else
+                              ("unlimited" if qt == "unlimited" else "one_time"),
+                "hour_cap": 100_000,
             })
 
         # 2. 无鉴权端点
@@ -245,8 +263,80 @@ def _parse_model(model: str) -> tuple[str, str]:
     return "", model
 
 
+# ---------------- 智能调度 ----------------
+def track_usage(u: dict, pin: int, pout: int) -> None:
+    """记一次用量（滑动窗口）。"""
+    now = time.time()
+    with USAGE_LOCK:
+        rec = USAGE.setdefault(u["id"], {"tokens_in": 0, "tokens_out": 0,
+                                         "requests": 0, "first_used": now,
+                                         "window_start": now,
+                                         "window_tokens": 0})
+        # 窗口滚动
+        if now - rec["window_start"] > WINDOW_SEC:
+            rec["window_start"] = now
+            rec["window_tokens"] = 0
+        rec["tokens_in"] += pin
+        rec["tokens_out"] += pout
+        rec["requests"] += 1
+        rec["window_tokens"] += pin + pout
+        rec["last_used"] = now
+
+
+def _sched_weight(u: dict) -> float:
+    """调度权重 = 优先级 × 健康分 × 剩余额度因子 × 冷却因子。
+
+    - credential（单号额度有限）: 有窗口预算，超了降权
+    - endpoint（无鉴权）: 不限额，权重天然高
+    - 每号有小时窗口上限，避免一个号被打爆
+    """
+    w = float(u.get("priority", 50))
+
+    # 健康分（-20 ~ +20 映射到 0.2 ~ 1.5）
+    w *= max(0.2, min(1.5, 1.0 + u.get("score", 0) * 0.05))
+
+    if u["type"] == "credential":
+        # 单号额度保护
+        # 402/429 冷却期: 10 分钟内权重 0
+        with USAGE_LOCK:
+            rec = USAGE.get(u["id"]) or {}
+        if rec.get("quota_dead") and time.time() - rec["quota_dead"] < 600:
+            return 0.01
+
+        qtype = u.get("quota_type") or "one_time"
+        if qtype == "unlimited":
+            # 不限量：只受健康分约束
+            pass
+        elif qtype == "periodic":
+            # 周期性额度：只看小时窗口，不看总量（会回血）
+            hour_cap = float(u.get("hour_cap", 100_000))
+            window = rec.get("window_tokens", 0)
+            if window >= hour_cap:
+                w *= 0.1
+            elif window > hour_cap * 0.7:
+                w *= 0.5
+        else:
+            # 一次性额度：总量预算制，省着用
+            quota_num = u.get("quota_num") or 0
+            budget = quota_num * 10 if quota_num else 500_000
+            used_total = rec.get("tokens_in", 0) + rec.get("tokens_out", 0)
+            window = rec.get("window_tokens", 0)
+            if budget > 0:
+                ratio = used_total / budget
+                if ratio >= 1.0:
+                    w *= 0.05
+                elif ratio > 0.8:
+                    w *= (1.0 - (ratio - 0.8) / 0.2 * 0.95)
+            hour_cap = float(u.get("hour_cap", 100_000))
+            if window >= hour_cap:
+                w *= 0.1
+            elif window > hour_cap * 0.7:
+                w *= 0.5
+    return max(0.01, w)
+
+
 def _candidates(model: str) -> list[tuple[dict, str]]:
-    """返回 [(upstream, 真实模型名)] 候选列表，按优先级+健康分。"""
+    """返回 [(upstream, 真实模型名)] 候选列表，按调度权重排序。"""
     ch, real = _parse_model(model)
     with _lock:
         ups = list(UPSTREAMS.values())
@@ -259,11 +349,14 @@ def _candidates(model: str) -> list[tuple[dict, str]]:
         if real in u["models"]:
             out.append((u, real))
     if not out and not ch:
-        # 无前缀且全局没有：允许没有模型列表的渠道试透传
         for u in ups:
             out.append((u, real))
-    out.sort(key=lambda x: (-(x[0].get("priority", 0)),
-                            -x[0].get("score", 0)))
+    # 智能调度排序: 权重 + 同权重按稳定散列打散（负载均衡）
+    import hashlib
+    def jitter(u: dict) -> float:
+        h = hashlib.md5(f"{u['id']}:{real}".encode()).hexdigest()
+        return int(h[:8], 16) / 0xFFFFFFFF
+    out.sort(key=lambda x: (-_sched_weight(x[0]), jitter(x[0])))
     return out[:8]
 
 
@@ -321,8 +414,30 @@ def admin_upstreams(authorization: str | None = Header(None),
     for u in ups:
         u["model_count"] = len(u.get("models") or [])
         u["sample_models"] = (u.get("models") or [])[:6]
+        u["sched_weight"] = round(_sched_weight(u), 2)
         u.pop("api_key", None)
-    return {"items": sorted(ups, key=lambda x: -x.get("score", 0))}
+    with USAGE_LOCK:
+        usage = {k: {kk: (round(vv, 0) if isinstance(vv, float) else vv)
+                     for kk, vv in v.items() if kk != "first_used"}
+                 for k, v in USAGE.items()}
+    return {"items": sorted(ups, key=lambda x: -x.get("sched_weight", 0)),
+            "usage": usage,
+            "sched": {"window_sec": WINDOW_SEC,
+                      "hour_cap_default": 100_000,
+                      "budget_default": 500_000}}
+
+
+@app.post("/admin/usage/reset")
+def admin_usage_reset(upstream_id: str = "",
+                      authorization: str | None = Header(None),
+                      x_api_key: str | None = Header(None)):
+    _check(authorization, x_api_key)
+    with USAGE_LOCK:
+        if upstream_id:
+            USAGE.pop(upstream_id, None)
+        else:
+            USAGE.clear()
+    return {"ok": True, "cleared": upstream_id or "all"}
 
 
 @app.post("/admin/refresh")
@@ -367,6 +482,7 @@ def _forward(body: dict, model: str):
                     pout = int(d.get("eval_count") or 0)
                     STATE["stats"]["tokens_in"] += pin
                     STATE["stats"]["tokens_out"] += pout
+                    track_usage(u, pin, pout)
                     d = {
                         "id": f"chatcmpl-wh-{int(time.time()*1000)}",
                         "object": "chat.completion",
@@ -398,8 +514,11 @@ def _forward(body: dict, model: str):
                     if str(content).strip() or not body.get("stream"):
                         _mark(u, True)
                         usage = d.get("usage") or {}
-                        STATE["stats"]["tokens_in"] += int(usage.get("prompt_tokens") or 0)
-                        STATE["stats"]["tokens_out"] += int(usage.get("completion_tokens") or 0)
+                        pin = int(usage.get("prompt_tokens") or 0)
+                        pout = int(usage.get("completion_tokens") or 0)
+                        STATE["stats"]["tokens_in"] += pin
+                        STATE["stats"]["tokens_out"] += pout
+                        track_usage(u, pin, pout)
                         d["model"] = f"{u['channel']}/{real_model}"
                         d["_wh_upstream"] = u["id"]
                         return d, u
@@ -410,6 +529,16 @@ def _forward(body: dict, model: str):
                 last_err = f"{u['channel']}: HTTP {r.status_code}"
                 _mark(u, False)
                 STATE["stats"]["failovers"] += 1
+                # 402=欠费 429=限流: 额度问题，重罚让调度避开
+                if r.status_code in (402, 429):
+                    with USAGE_LOCK:
+                        rec = USAGE.setdefault(u["id"], {"tokens_in": 0, "tokens_out": 0,
+                                                         "requests": 0,
+                                                         "window_start": time.time(),
+                                                         "window_tokens": 0})
+                        rec["quota_dead"] = time.time()
+                    _mark(u, False)
+                    _mark(u, False)   # 双重扣分
         except Exception as e:
             last_err = f"{u['channel']}: {type(e).__name__}"
             _mark(u, False)
