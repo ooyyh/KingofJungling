@@ -1,0 +1,166 @@
+# WildHunt 配置（全部可编辑，UI 里也能改）
+
+qqbot:
+  enabled: true
+  app_id: "1906649127"
+  app_secret: "hKlzyiEXTBh03qMb"
+  msg_type: markdown
+  sandbox: false
+  msg_id: ""
+  msg_seq: 1
+  targets:
+    - kind: c2c
+      id: "C61FCD0B3771B9635C569599E48D8E27"
+      label: "八方(私聊)"
+  retry:
+    times: 3
+    backoff: 2
+  timeout: 20
+
+notify_policy:
+  daily_report: true
+  new_endpoints: true
+  endpoint_dead: false
+  run_failed: true
+  instance_down: true
+  min_score: 70
+  max_items_per_msg: 20
+
+schedule:
+  cron: "0 0 * * *"
+  timezone: "Asia/Shanghai"
+  enabled: true
+
+fofa:
+  accounts:
+    - email: "test@test.com"
+      key: "f0849496b88fd9b8052b9e5ef9637209"
+      label: "主账号(dob147)"
+  qps: 1.0
+  page_size: 100
+  max_pages: 1
+
+collectors:
+  fofa:
+    enabled: true
+    # 目标：能真出端点的查询（存活率优先，命中量其次）
+    queries:
+      - 'body="Ollama is running" && status_code="200"'
+      - 'body="/api/tags" && body="/api/generate" && status_code="200"'
+      - 'body="OmniRoute" && body="AI Gateway"'
+      - 'body="open-webui" && status_code="200"'
+      - 'body="lobe-chat" || body="librechat"'
+      - 'body="one-api" || body="new-api"'
+      - 'body="dify" || body="fastgpt"'
+      - 'body="/v1/chat/completions" && status_code="200"'
+      - 'body="anythingllm" || body="localai"'
+      - 'body="gpt4free" || body="g4f"'
+  github:
+    enabled: false
+    queries: []
+  proxy_pool:
+    enabled: false
+    sources: []
+  manual:
+    enabled: false
+    urls: []
+
+probe:
+  concurrency: 50
+  timeout: 10
+  follow_redirects: true
+  verify_tls: false
+  user_agents:
+    - "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+  retry: 1
+
+fingerprint:
+  rules_dir: rules
+  hot_reload: true
+  drop_below: 0
+
+verify:
+  require_models: true
+  require_chat: true
+  probe_context: false
+  probe_tools: false
+  probe_stream: true
+  consecutive_ok: 2
+  max_ctx_probe_chars: 600000
+
+catalog:
+  db_path: data/wildhunt.db
+  keep_days: 30
+  auto_drop_fail_days: 7
+  score_weights:
+    reachable: 20
+    models: 20
+    chat_ok: 25
+    context: 15
+    stream: 10
+    tools: 10
+
+# ===== 注册机（P4）=====
+register:
+  enabled: true
+  headless: true
+  timeout: 60
+  max_concurrent: 2
+  mail:
+    enabled_providers:
+      - 1secmail
+      - mail.tm
+    order:
+      - 1secmail
+      - mail.tm
+    mail.tm: {}
+    1secmail: {}
+    temp.tf:
+      base_url: ""
+      admin_password: ""
+      domain: ""
+
+# ===== 打码工具槽（预留，填 key 即生效）=====
+captcha:
+  enabled: true
+  provider: manual
+  fallback:
+    - manual
+  manual:
+    dir: data/captcha
+    timeout: 300
+  yescaptcha:
+    client_key: ""
+  capsolver:
+    api_key: ""
+  2captcha:
+    api_key: ""
+  anticaptcha:
+    api_key: ""
+  custom:
+    url: ""
+    method: POST
+    image_field: image
+    image_encoding: base64
+    result_path: data.text
+    token_field: ""
+
+runtime:
+  port_range:
+    - 2300
+    - 2400
+  default_admin_keys:
+    - "727828mkW!"
+  protocols:
+    - openai
+    - anthropic
+    - responses
+    - gemini
+  auto_start_new: true
+  max_instances: 20
+
+ui:
+  host: 0.0.0.0
+  port: 8080
+  admin_token: "727828mkW!"
+  theme: claude

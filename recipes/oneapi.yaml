@@ -1,0 +1,32 @@
+# 注册配方：One API / New API 面板
+#
+# 这类面板默认管理员 admin/123456 或开放注册，注册后可在「令牌」页拿 key。
+site: "https://oneapi.example.com"
+match_hosts: ["oneapi", "newapi"]
+delete_mailbox: false
+
+steps:
+  - goto: "/register"
+  - wait_selector: "input[name=username]"
+  - fill: {selector: "input[name=username]", value: "{{name}}"}
+  - fill: {selector: "input[name=email]", value: "{{email}}"}
+  - fill: {selector: "input[name=password]", value: "{{password}}"}
+  - click: "button[type=submit]"
+  - wait: 2
+  # 登录
+  - goto: "/login"
+  - fill: {selector: "input[name=username]", value: "{{name}}"}
+  - fill: {selector: "input[name=password]", value: "{{password}}"}
+  - click: "button[type=submit]"
+  - wait: 3
+  # 去令牌页新建
+  - goto: "/panel/token"
+  - click: "button:has-text('添加令牌')"
+  - wait: 2
+  - capture:
+      key: {selector: ".token-key", attr: "text"}
+      cookie: {type: "cookie", name: "session"}
+
+verify:
+  url: "https://oneapi.example.com/v1/models"
+  auth: {type: "bearer", value: "{{key}}"}

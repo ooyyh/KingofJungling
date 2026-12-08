@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WildHunt · 打野平台</title>
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='42' fill='%23c15f3c'/></svg>">
+</head>
+<body>
+<div id="app">
+  <aside class="sidebar">
+    <div class="brand"><span class="dot"></span>WildHunt</div>
+    <div class="brand-sub">AI 打野平台</div>
+
+    <button class="nav-item active" data-page="dashboard"><span class="ico">◈</span>仪表盘</button>
+    <button class="nav-item" data-page="collect"><span class="ico">◇</span>采集</button>
+    <button class="nav-item" data-page="rules"><span class="ico">◉</span>指纹规则</button>
+    <button class="nav-item" data-page="kb"><span class="ico">❖</span>知识库</button>
+    <button class="nav-item" data-page="endpoints"><span class="ico">◆</span>端点</button>
+    <button class="nav-item" data-page="instances"><span class="ico">⇄</span>反代实例</button>
+    <button class="nav-item" data-page="register"><span class="ico">✚</span>注册机</button>
+    <button class="nav-item" data-page="captcha"><span class="ico">◘</span>打码槽</button>
+    <button class="nav-item" data-page="targets"><span class="ico">◌</span>目标库</button>
+    <button class="nav-item" data-page="logs"><span class="ico">▤</span>日志</button>
+    <div class="nav-sep"></div>
+    <button class="nav-item" data-page="settings"><span class="ico">⚙</span>设置</button>
+
+    <div class="sidebar-foot" id="sideStats">
+      <div class="stat"><span>目标</span><b id="s-targets">–</b></div>
+      <div class="stat"><span>端点</span><b id="s-endpoints">–</b></div>
+      <div class="stat"><span>存活</span><b id="s-alive">–</b></div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <h1 id="pageTitle">仪表盘</h1>
+      <div class="topbar-actions">
+        <span id="runIndicator" style="font-size:12.5px;color:var(--ink-faint)"></span>
+        <button class="btn btn-ghost btn-sm" id="btnTheme" title="切换主题">◐</button>
+        <button class="btn btn-primary" id="btnRun">▶ 立即运行</button>
+      </div>
+    </header>
+    <main class="content" id="content"></main>
+  </div>
+</div>
+<div id="toasts"></div>
+<script src="/assets/app.js"></script>
+</body>
+</html>

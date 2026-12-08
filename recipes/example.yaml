@@ -1,0 +1,47 @@
+# 注册配方示例 —— 复制改一下就能用
+#
+# 字段:
+#   site:         目标站根地址
+#   match_hosts:  域名匹配（endpoints.url 里包含任一即命中）
+#   password:     固定密码，不填则自动生成
+#   steps:        步骤列表，按顺序执行
+#   verify:       拿到凭据后如何验证
+#
+# 步骤类型:
+#   goto:         打开页面（相对路径自动拼 site）
+#   fill:         填表单 {selector, value}
+#   click:        点击元素
+#   press:        按键（如 Enter）
+#   wait:         等待秒数
+#   wait_selector:等元素出现
+#   wait_email:   等邮件 {timeout, link:true/false, link_contains}
+#   captcha:      打码 {type: turnstile|image, site_key, selector, input, field}
+#   capture:      抓取 {name: {selector, attr} | {type:cookie,name} | {type:js,expr} | {type:url,regex}}
+#   http:         直接发 HTTP {url, method, json, headers, capture_path, capture_as}
+#   sleep:        睡眠秒数
+#
+# 占位符:
+#   {{email}} {{password}} {{site}} {{name}} {{code}} {{link}} {{captcha_text}}
+
+site: "https://example.com"
+match_hosts: ["example.com"]
+delete_mailbox: true
+
+steps:
+  - goto: "/signup"
+  - wait_selector: "input[name=email]"
+  - fill: {selector: "input[name=email]", value: "{{email}}"}
+  - fill: {selector: "input[name=password]", value: "{{password}}"}
+  - fill: {selector: "input[name=password_confirm]", value: "{{password}}"}
+  - click: "button[type=submit]"
+  - wait_email: {timeout: 150}
+  - fill: {selector: "input[name=code]", value: "{{code}}"}
+  - click: "button[type=submit]"
+  - wait: 3
+  - capture:
+      key: {selector: ".api-key", attr: "text"}
+      cookie: {type: "cookie", name: "session"}
+
+verify:
+  url: "https://example.com/v1/models"
+  auth: {type: "bearer", value: "{{key}}"}

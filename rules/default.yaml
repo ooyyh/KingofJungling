@@ -1,0 +1,502 @@
+# 指纹规则库 —— 可自由增删，UI 里可编辑，热重载立即生效
+#
+# 字段说明:
+#   id:       唯一标识
+#   kind:     归类（决定用哪个适配器验证）
+#   score:    命中加分；负数=排除
+#   match:    匹配条件  all=全部满足 / any=任一满足 / not_any=任一命中则否决
+#   evidence: 命中说明
+#   verify:   交给哪个适配器（openai_probe / ollama_probe / manual）
+#
+# 可匹配字段:
+#   body / title / server / path / status / body_re(正则) / header.<name>
+#
+# 打分规则: 同 kind 取最高分，其他 kind 命中的分按 30% 加权。负分 kind=dead 命中即丢弃。
+
+rules:
+  # ============================================================
+  # 一、排除项（负分）
+  # ============================================================
+  - id: dead_parked
+    kind: dead
+    score: -100
+    evidence: 域名待售 / 停放页
+    match:
+      any:
+        - body: "is for sale"
+        - body: "buy this domain"
+        - body: "domain is for sale"
+        - body: "this domain may be for sale"
+        - body: "parked domain"
+        - body: "hugedomains"
+        - body: "sedoparking"
+        - body: "afternic"
+        - body: "dan.com"
+        - body: "name.ai"
+        - body_re: "is for sale.{0,40}(name\\.ai|godaddy|afternic)"
+
+  - id: dead_404
+    kind: dead
+    score: -100
+    evidence: 错误页
+    match:
+      any:
+        - title: "404"
+        - title: "not found"
+        - title: "403 forbidden"
+        - title: "error"
+        - body: "page not found"
+
+  - id: dead_default_page
+    kind: dead
+    score: -60
+    evidence: 默认页 / 建设中
+    match:
+      any:
+        - title: "welcome to nginx"
+        - title: "apache2 ubuntu default page"
+        - body: "it works!"
+        - title: "index of /"
+        - title: "coming soon"
+        - title: "under construction"
+        - title: "site not found"
+        - body: "this site can't be reached"
+
+  - id: dead_login_wall
+    kind: dead
+    score: -45
+    evidence: 纯登录墙，无匿名入口
+    match:
+      all:
+        - any:
+            - title: "sign in"
+            - title: "log in"
+            - title: "login"
+            - body: "please sign in"
+            - body: "sign in to continue"
+        - not_any:
+            - body: "continue as guest"
+            - body: "no signup"
+            - body: "try without"
+            - body: "免费试用"
+            - body: "无需登录"
+
+  # ============================================================
+  # 二、OpenAI 兼容网关（最高价值）
+  # ============================================================
+  - id: openai_compat_strong
+    kind: openai_compat
+    score: 95
+    verify: openai_probe
+    evidence: 明确暴露 OpenAI 兼容接口
+    match:
+      any:
+        - body: "/v1/chat/completions"
+        - body: "/v1/completions"
+        - body: "v1/chat/completions"
+        - body: "openai-compatible"
+        - body: "openai compatible"
+
+  - id: openai_models_endpoint
+    kind: openai_compat
+    score: 80
+    verify: openai_probe
+    evidence: 页面含 /v1/models 引用
+    match:
+      all:
+        - any:
+            - body: "/v1/models"
+            - body: "v1/models"
+        - not_any:
+            - body: "openai api key required"
+            - body: "invalid api key"
+
+  - id: omniroute
+    kind: openai_compat
+    score: 92
+    verify: openai_probe
+    evidence: OmniRoute 多供应商网关
+    match:
+      any:
+        - body: "omniroute"
+        - title: "omniroute"
+
+  - id: one_api_panel
+    kind: openai_compat
+    score: 85
+    verify: openai_probe
+    evidence: One API / New API 分发面板
+    match:
+      any:
+        - body: "one-api"
+        - body: "new-api"
+        - body: "newapi"
+        - title: "one api"
+        - title: "new api"
+        - title: "oneapi"
+
+  - id: openwebui
+    kind: openai_compat
+    score: 88
+    verify: openai_probe
+    evidence: Open WebUI 部署（默认开放注册/免登录）
+    match:
+      any:
+        - body: "open-webui"
+        - body: "openwebui"
+        - title: "open webui"
+        - header.x-openwebui: ""
+
+  - id: librechat
+    kind: openai_compat
+    score: 82
+    verify: openai_probe
+    evidence: LibreChat 部署
+    match:
+      any:
+        - body: "librechat"
+        - title: "librechat"
+
+  - id: lobe_chat
+    kind: openai_compat
+    score: 82
+    verify: openai_probe
+    evidence: LobeChat 部署
+    match:
+      any:
+        - body: "lobe-chat"
+        - body: "lobechat"
+        - title: "lobe chat"
+        - body: "lobehub"
+
+  - id: nextchat
+    kind: openai_compat
+    score: 80
+    verify: openai_probe
+    evidence: NextChat / ChatGPT-Next-Web
+    match:
+      any:
+        - body: "chatgpt-next-web"
+        - body: "nextchat"
+        - title: "nextchat"
+        - body: "next-web"
+
+  - id: dify
+    kind: openai_compat
+    score: 85
+    verify: openai_probe
+    evidence: Dify 平台
+    match:
+      any:
+        - body: "dify"
+        - title: "dify"
+        - body: "langgenius"
+
+  - id: fastgpt
+    kind: openai_compat
+    score: 82
+    verify: openai_probe
+    evidence: FastGPT 平台
+    match:
+      any:
+        - body: "fastgpt"
+        - title: "fastgpt"
+
+  - id: anythingllm
+    kind: openai_compat
+    score: 80
+    verify: openai_probe
+    evidence: AnythingLLM 部署
+    match:
+      any:
+        - body: "anythingllm"
+        - title: "anythingllm"
+
+  - id: localai
+    kind: openai_compat
+    score: 80
+    verify: openai_probe
+    evidence: LocalAI 部署
+    match:
+      any:
+        - body: "localai"
+        - title: "localai"
+
+  - id: gpt4free
+    kind: openai_compat
+    score: 78
+    verify: openai_probe
+    evidence: gpt4free / g4f 网关
+    match:
+      any:
+        - body: "gpt4free"
+        - body: "g4f"
+        - title: "g4f"
+
+  - id: openai_playground
+    kind: openai_compat
+    score: 72
+    verify: openai_probe
+    evidence: 在线 Playground（通常免鉴权）
+    match:
+      all:
+        - any:
+            - title: "playground"
+            - body: "playground"
+        - any:
+            - body: "temperature"
+            - body: "max_tokens"
+            - body: "top_p"
+            - body: "system prompt"
+
+  # ============================================================
+  # 三、本地部署推理服务
+  # ============================================================
+  - id: ollama_ui
+    kind: ollama
+    score: 90
+    verify: ollama_probe
+    evidence: Ollama 服务（可能完全无鉴权）
+    match:
+      any:
+        - body: "ollama is running"
+        - title: "ollama"
+        - body: "/api/tags"
+        - body: "/api/generate"
+        - body: "/api/chat"
+        - header.x-ollama: ""
+
+  - id: vllm
+    kind: openai_compat
+    score: 85
+    verify: openai_probe
+    evidence: vLLM 部署
+    match:
+      any:
+        - body: "vllm"
+        - header.x-powered-by: "vllm"
+        - body: "vllm-engine"
+
+  - id: lmstudio
+    kind: openai_compat
+    score: 78
+    verify: openai_probe
+    evidence: LM Studio 本地服务
+    match:
+      any:
+        - body: "lm studio"
+        - body: "lmstudio"
+        - title: "lm studio"
+
+  - id: sglang
+    kind: openai_compat
+    score: 82
+    verify: openai_probe
+    evidence: SGLang 部署
+    match:
+      any:
+        - body: "sglang"
+        - title: "sglang"
+
+  - id: text_generation_webui
+    kind: openai_compat
+    score: 72
+    verify: openai_probe
+    evidence: Text Generation WebUI
+    match:
+      any:
+        - body: "text-generation-webui"
+        - title: "text generation webui"
+        - body: "text generation web ui"
+
+  - id: llamacpp
+    kind: openai_compat
+    score: 78
+    verify: openai_probe
+    evidence: llama.cpp server
+    match:
+      any:
+        - body: "llama.cpp"
+        - server: "llama.cpp"
+        - body: "llamacpp"
+
+  # ============================================================
+  # 四、匿名 guest 会话（Lumo 型）
+  # ============================================================
+  - id: guest_session
+    kind: guest_session
+    score: 80
+    evidence: 明确提供匿名/游客会话
+    match:
+      any:
+        - body: "continue as guest"
+        - body: "try without signing up"
+        - body: "no signup required"
+        - body: "no login required"
+        - body: "without an account"
+        - body: "无需登录"
+        - body: "免登录"
+        - body: "游客模式"
+        - body: "免注册"
+
+  - id: privacy_first_chat
+    kind: guest_session
+    score: 70
+    evidence: 隐私优先 / 无日志声明
+    match:
+      all:
+        - any:
+            - body: "no logs"
+            - body: "no tracking"
+            - body: "privacy-first"
+            - body: "privacy first"
+            - body: "不记录"
+            - body: "无日志"
+        - any:
+            - body: "chat"
+            - title: "chat"
+            - body: "assistant"
+
+  # ============================================================
+  # 五、文档助手（严格版，避免噪音）
+  # ============================================================
+  - id: doc_assistant_strong
+    kind: doc_assistant
+    score: 68
+    evidence: 明确的 PDF/文档对话产品
+    match:
+      any:
+        - body: "chat with your pdf"
+        - body: "chat with your documents"
+        - body: "chat with your files"
+        - body: "chat with pdf"
+        - body: "pdf chatbot"
+        - body: "document assistant"
+        - body: "ask your documents"
+        - body: "与文档对话"
+        - body: "文档问答"
+        - body: "pdf 对话"
+
+  - id: doc_assistant_medium
+    kind: doc_assistant
+    score: 52
+    evidence: RAG / 知识库应用
+    match:
+      all:
+        - any:
+            - body: "upload your pdf"
+            - body: "drop your pdf"
+            - body: "upload documents"
+            - body: "knowledge base"
+            - body: "知识库"
+        - any:
+            - body: "embedding"
+            - body: "vector store"
+            - body: "rag"
+            - body: "retrieval"
+
+  # ============================================================
+  # 六、悬浮助手 / AI 客服（严格版）
+  # ============================================================
+  - id: float_widget_ai
+    kind: float_widget
+    score: 55
+    evidence: 网页 AI 悬浮助手
+    match:
+      all:
+        - any:
+            - body: "chat-widget"
+            - body: "chatbot-widget"
+            - body: "chatwoot"
+            - body: "crisp.chat"
+            - body: "tawk.to"
+            - body: "intercom"
+            - body: "tidio"
+            - body: "livechat"
+        - any:
+            - body: "ai assistant"
+            - body: "ai agent"
+            - body: "智能助手"
+            - body: "ai 助手"
+            - body: "ask ai"
+
+  - id: ai_customer_service
+    kind: ai_customer_service
+    score: 60
+    evidence: AI 客服系统
+    match:
+      any:
+        - body: "ai customer service"
+        - body: "ai support bot"
+        - body: "ai customer support"
+        - body: "ai 客服"
+        - body: "智能客服"
+        - body: "ai agent for support"
+
+  # ============================================================
+  # 七、需注册 / 免费额度（交给注册机）
+  # ============================================================
+  - id: free_tier_signup
+    kind: register_flow
+    score: 45
+    evidence: 新用户注册送免费额度
+    match:
+      all:
+        - any:
+            - body: "free trial"
+            - body: "free credits"
+            - body: "free tokens"
+            - body: "sign up for free"
+            - body: "免费额度"
+            - body: "免费试用"
+        - any:
+            - body: "api key"
+            - body: "get started"
+            - body: "create account"
+            - body: "获取密钥"
+
+  # ============================================================
+  # 八、辅助信号（低分，只做加分）
+  # ============================================================
+  - id: model_names
+    kind: openai_compat
+    score: 25
+    evidence: 页面出现主流模型名
+    match:
+      any:
+        - body: "gpt-4"
+        - body: "gpt-5"
+        - body: "claude-3"
+        - body: "claude-sonnet"
+        - body: "deepseek"
+        - body: "qwen"
+        - body: "glm-4"
+        - body: "llama-3"
+        - body: "gemini-"
+        - body: "mistral"
+
+  - id: uvicorn_backend
+    kind: openai_compat
+    score: 20
+    evidence: uvicorn 后端（Python AI 服务常见）
+    match:
+      any:
+        - header.server: "uvicorn"
+        - header.x-powered-by: "uvicorn"
+
+  - id: fastapi_docs
+    kind: openai_compat
+    score: 35
+    verify: openai_probe
+    evidence: FastAPI 自动文档页，多半有开放 API
+    match:
+      all:
+        - any:
+            - body: "swagger ui"
+            - title: "fastapi"
+            - body: "openapi.json"
+        - any:
+            - body: "chat"
+            - body: "completion"
+            - body: "llm"
+            - body: "model"

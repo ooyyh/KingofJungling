@@ -1,0 +1,1498 @@
+/* WildHunt 前端（原生 JS，无构建） */
+'use strict';
+
+// ---------------- 基础 ----------------
+const API = {
+  token: localStorage.getItem('wh_token') || '',
+  headers() {
+    const h = { 'Content-Type': 'application/json' };
+    if (this.token) h['Authorization'] = 'Bearer ' + this.token;
+    return h;
+  },
+  async req(method, path, body) {
+    const opt = { method, headers: this.headers() };
+    if (body !== undefined) opt.body = JSON.stringify(body);
+    const r = await fetch(path, opt);
+    if (r.status === 401) {
+      askToken();
+      throw new Error('unauthorized');
+    }
+    const txt = await r.text();
+    let d = null;
+    try { d = txt ? JSON.parse(txt) : null; } catch (e) { d = { raw: txt }; }
+    if (!r.ok) throw new Error((d && (d.detail || d.error)) || ('HTTP ' + r.status));
+    return d;
+  },
+  get(p) { return this.req('GET', p); },
+  post(p, b) { return this.req('POST', p, b); },
+  patch(p, b) { return this.req('PATCH', p, b); },
+  del(p) { return this.req('DELETE', p); },
+};
+
+function askToken() {
+  const t = prompt('请输入 Admin Token（admin:727828mkW! 里的密码部分）', API.token || '727828mkW!');
+  if (t !== null) {
+    API.token = t.trim();
+    localStorage.setItem('wh_token', API.token);
+    location.reload();
+  }
+}
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function toast(msg, kind) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (kind ? ' ' + kind : '');
+  el.textContent = msg;
+  document.getElementById('toasts').appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+function fmtTime(s) {
+  if (!s) return '–';
+  return String(s).replace('T', ' ').replace(/\+.*$/, '');
+}
+
+function badge(text, kind) {
+  return `<span class="badge ${kind || ''}">${esc(text)}</span>`;
+}
+
+// ---------------- 路由 ----------------
+const PAGES = {
+  dashboard: { title: '仪表盘', render: renderDashboard },
+  collect:   { title: '采集', render: renderCollect },
+  rules:     { title: '指纹规则', render: renderRules },
+  kb:        { title: '知识库', render: renderKb },
+  endpoints: { title: '端点', render: renderEndpoints },
+  instances: { title: '反代实例', render: renderInstances },
+  register:  { title: '注册机', render: renderRegister },
+  captcha:   { title: '打码槽', render: renderCaptcha },
+  targets:   { title: '目标库', render: renderTargets },
+  logs:      { title: '日志', render: renderLogs },
+  settings:  { title: '设置', render: renderSettings },
+};
+
+let currentPage = 'dashboard';
+
+function go(page) {
+  if (!PAGES[page]) page = 'dashboard';
+  currentPage = page;
+  document.querySelectorAll('.nav-item').forEach(b => {
+    b.classList.toggle('active', b.dataset.page === page);
+  });
+  document.getElementById('pageTitle').textContent = PAGES[page].title;
+  location.hash = page;
+  PAGES[page].render(document.getElementById('content'));
+}
+
+// ---------------- 仪表盘 ----------------
+async function renderDashboard(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let s, sch, runs;
+  try {
+    [s, sch, runs] = await Promise.all([
+      API.get('/api/stats'),
+      API.get('/api/schedule'),
+      API.get('/api/runs?limit=8'),
+    ]);
+  } catch (e) {
+    root.innerHTML = `<div class="card"><p>加载失败：${esc(e.message)}</p>
+      <button class="btn" onclick="askToken()">重新输入 Token</button></div>`;
+    return;
+  }
+
+  const funnel = [
+    ['目标', s.targets, ''],
+    ['探活', s.probes, ''],
+    ['存活', s.alive, 'ok'],
+    ['指纹', s.fingerprints, ''],
+    ['端点', s.endpoints, 'accent'],
+    ['可用', s.endpoints_alive, 'ok'],
+  ];
+
+  root.innerHTML = `
+  <div class="grid grid-4" style="margin-bottom:16px">
+    ${funnel.map(([l, v, k]) => `
+      <div class="metric ${k}">
+        <div class="metric-label">${l}</div>
+        <div class="metric-value">${v ?? 0}</div>
+      </div>`).join('')}
+  </div>
+
+  <div class="grid grid-2">
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">今日漏斗</h3>
+        <span class="badge ${sch.enabled ? 'badge-ok' : 'badge-warn'}">
+          ${sch.enabled ? '定时开启' : '定时关闭'}
+        </span>
+      </div>
+      <div style="font-size:13px;color:var(--ink-soft);margin-bottom:14px">
+        下次运行：<b>${esc(sch.next_run ? fmtTime(sch.next_run) : '未调度')}</b>
+        <span class="mono" style="color:var(--ink-faint)">（${esc(sch.cron || '')}）</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:9px">
+        ${funnel.map(([l, v]) => {
+          const max = Math.max(1, s.targets || 1);
+          const w = Math.min(100, (v / max) * 100);
+          return `<div>
+            <div class="row" style="justify-content:space-between;font-size:12.5px">
+              <span>${l}</span><b class="mono">${v ?? 0}</b>
+            </div>
+            <div class="bar" style="margin-top:4px"><div class="bar-fill" style="width:${w}%"></div></div>
+          </div>`;
+        }).join('')}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">类型分布</h3></div>
+      ${(s.by_kind && s.by_kind.length) ? `
+        <table><thead><tr><th>类型</th><th>数量</th></tr></thead><tbody>
+        ${s.by_kind.map(r => `<tr><td>${badge(r.kind, 'badge-accent')}</td>
+          <td class="mono">${r.n}</td></tr>`).join('')}
+        </tbody></table>` : `<div class="empty"><div class="empty-title">暂无端点</div>
+        <div>点右上角「立即运行」跑一轮</div></div>`}
+    </div>
+  </div>
+
+  <div class="grid grid-2" style="margin-top:16px">
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">最近运行</h3></div>
+      ${runs.length ? `
+      <div class="table-wrap" style="max-height:340px">
+      <table><thead><tr><th>#</th><th>开始</th><th>状态</th><th>摘要</th></tr></thead><tbody>
+      ${runs.map(r => {
+        let st = {};
+        try { st = JSON.parse(r.stats || '{}'); } catch (e) {}
+        const k = r.status === 'ok' ? 'badge-ok' : (r.status === 'failed' ? 'badge-err' : 'badge-warn');
+        return `<tr>
+          <td class="mono">${r.id}</td>
+          <td class="mono" style="font-size:12px">${fmtTime(r.started_at)}</td>
+          <td>${badge(r.status, k)}</td>
+          <td class="mono" style="font-size:12px">采 ${st.collected || 0} · 活 ${st.alive || 0} · 存 ${st.kept || 0} · 新 ${st.new_endpoints || 0}</td>
+        </tr>`;
+      }).join('')}
+      </tbody></table></div>` : `<div class="empty"><div class="empty-title">还没跑过</div></div>`}
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">国家分布</h3></div>
+      ${(s.by_country && s.by_country.length) ? `
+        <table><thead><tr><th>国家</th><th>端点</th></tr></thead><tbody>
+        ${s.by_country.map(r => `<tr><td>${esc(r.country || '未知')}</td>
+          <td class="mono">${r.n}</td></tr>`).join('')}
+        </tbody></table>` : `<div class="empty"><div class="empty-title">暂无数据</div></div>`}
+    </div>
+  </div>`;
+}
+
+// ---------------- 采集 ----------------
+async function renderCollect(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let cfg;
+  try { cfg = await API.get('/api/config'); } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+  const fc = (cfg.collectors && cfg.collectors.fofa) || {};
+  const queries = fc.queries || [];
+
+  root.innerHTML = `
+  <div class="card">
+    <div class="card-head">
+      <div><h3 class="card-title">FOFA 查询模板</h3>
+      <p class="card-desc">一行一条，支持 FOFA 语法。保存后点「预估命中」可查条数（消耗查询额度）。</p></div>
+      <div class="row">
+        <button class="btn btn-sm" id="btnEst">预估命中</button>
+        <button class="btn btn-sm btn-primary" id="btnSaveQ">保存</button>
+      </div>
+    </div>
+    <div class="field">
+      <label>启用采集</label>
+      <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+        <input type="checkbox" id="fofaEnabled" ${fc.enabled ? 'checked' : ''}> FOFA
+      </label>
+    </div>
+    <textarea id="qbox" style="min-height:200px">${esc(queries.join('\n'))}</textarea>
+    <div id="estResult" class="hint"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">手工导入</h3></div>
+    <p class="card-desc">一行一个 URL，直接加入扫描队列（不消耗 FOFA 额度）。</p>
+    <textarea id="murls" placeholder="https://example.com&#10;http://1.2.3.4:8080" style="min-height:100px"></textarea>
+    <div class="row" style="margin-top:12px">
+      <button class="btn btn-primary btn-sm" id="btnSaveManual">保存手工列表</button>
+      <span class="hint">保存后随下次运行一起扫描</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">采集账号</h3></div>
+    <table><thead><tr><th>账号</th><th>Key</th><th>状态</th></tr></thead><tbody>
+    ${((cfg.fofa && cfg.fofa.accounts) || []).map(a => `<tr>
+      <td>${esc(a.label || a.email)}</td>
+      <td class="mono">${esc(a.key)}</td>
+      <td>${badge('已配置', 'badge-ok')}</td></tr>`).join('') ||
+      `<tr><td colspan="3">未配置账号</td></tr>`}
+    </tbody></table>
+    <p class="hint">账号在「设置 → 原始配置」里编辑，支持多账号轮换。</p>
+  </div>`;
+
+  document.getElementById('btnSaveQ').onclick = async () => {
+    const list = document.getElementById('qbox').value.split('\n').map(x => x.trim()).filter(Boolean);
+    try {
+      await API.post('/api/config', { patch: {
+        'collectors.fofa.queries': list,
+        'collectors.fofa.enabled': document.getElementById('fofaEnabled').checked,
+      }});
+      toast('已保存 ' + list.length + ' 条查询', 'ok');
+    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  };
+
+  document.getElementById('btnEst').onclick = async (ev) => {
+    const btn = ev.target; btn.disabled = true; btn.textContent = '查询中…';
+    const out = document.getElementById('estResult');
+    out.innerHTML = '<div class="spinner"></div> 逐个查询中（限速 1qps）…';
+    const list = document.getElementById('qbox').value.split('\n').map(x => x.trim()).filter(Boolean);
+    try {
+      const res = await API.post('/api/collect/estimate', { queries: list });
+      out.innerHTML = res.items.map(it =>
+        `<div class="row" style="justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--line)">
+          <span class="mono" style="font-size:12px">${esc(it.query)}</span>
+          <b class="mono">${it.error ? badge(it.error, 'badge-err') : it.count}</b>
+        </div>`).join('');
+    } catch (e) { out.textContent = '失败: ' + e.message; }
+    btn.disabled = false; btn.textContent = '预估命中';
+  };
+
+  document.getElementById('btnSaveManual').onclick = async () => {
+    const list = document.getElementById('murls').value.split('\n').map(x => x.trim()).filter(Boolean);
+    try {
+      await API.post('/api/config', { patch: {
+        'collectors.manual.urls': list,
+        'collectors.manual.enabled': true,
+      }});
+      toast('已保存 ' + list.length + ' 条手工 URL', 'ok');
+    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  };
+}
+
+// ---------------- 指纹规则 ----------------
+async function renderRules(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let data;
+  try { data = await API.get('/api/rules'); } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+  const files = data.files || [];
+  const cur = files[0] || { file: 'default.yaml', yaml: '' };
+
+  root.innerHTML = `
+  <div class="grid" style="grid-template-columns: 260px minmax(0,1fr);align-items:start">
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">规则文件</h3></div>
+      <div id="fileList">
+        ${files.map((f, i) => `<button class="nav-item ${i === 0 ? 'active' : ''}"
+          data-file="${esc(f.file)}">${esc(f.file)}</button>`).join('')}
+      </div>
+      <div class="nav-sep"></div>
+      <div class="row">
+        <input type="text" id="newFile" placeholder="new-rules.yaml" style="flex:1">
+        <button class="btn btn-sm" id="btnNewFile">+</button>
+      </div>
+      <p class="hint">新建后在右侧粘贴 YAML 保存。热重载立即生效。</p>
+    </div>
+
+    <div>
+      <div class="card">
+        <div class="card-head">
+          <div><h3 class="card-title" id="curFile">${esc(cur.file)}</h3>
+          <p class="card-desc">编辑后保存即热重载，无需重启。</p></div>
+          <button class="btn btn-primary btn-sm" id="btnSaveRule">保存</button>
+        </div>
+        <textarea id="ruleBox" style="min-height:420px">${esc(cur.yaml)}</textarea>
+        <div id="ruleMsg" class="hint"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h3 class="card-title">即时测试</h3></div>
+        <p class="card-desc">贴一段 HTML / 标题 / Server，立即看命中哪些规则、归到哪类。</p>
+        <div class="grid grid-2">
+          <div class="field"><label>URL</label><input type="text" id="tUrl" placeholder="https://x.com"></div>
+          <div class="field"><label>Title</label><input type="text" id="tTitle" placeholder="Chat Playground"></div>
+        </div>
+        <div class="field"><label>Server 头</label><input type="text" id="tServer" placeholder="uvicorn"></div>
+        <div class="field"><label>Body</label>
+          <textarea id="tBody" style="min-height:110px" placeholder='<html>.../v1/chat/completions...</html>'></textarea></div>
+        <button class="btn btn-primary btn-sm" id="btnTest">测试命中</button>
+        <div id="testResult" style="margin-top:14px"></div>
+      </div>
+    </div>
+  </div>`;
+
+  let activeFile = cur.file;
+  let activeYaml = cur.yaml;
+
+  function selectFile(name) {
+    const f = files.find(x => x.file === name);
+    activeFile = name;
+    activeYaml = f ? f.yaml : '';
+    document.getElementById('curFile').textContent = name;
+    document.getElementById('ruleBox').value = activeYaml;
+    document.querySelectorAll('#fileList .nav-item').forEach(b =>
+      b.classList.toggle('active', b.dataset.file === name));
+  }
+
+  document.querySelectorAll('#fileList .nav-item').forEach(b => {
+    b.onclick = () => selectFile(b.dataset.file);
+  });
+
+  document.getElementById('btnNewFile').onclick = () => {
+    const n = document.getElementById('newFile').value.trim();
+    if (!n) return;
+    const name = n.endsWith('.yaml') || n.endsWith('.yml') ? n : n + '.yaml';
+    const tpl = 'rules:\n  - id: my_rule\n    kind: openai_compat\n    score: 50\n    evidence: 说明\n    match:\n      any:\n        - body: "keyword"\n';
+    API.post('/api/rules', { file: name, yaml: tpl })
+      .then(() => { toast('已创建 ' + name, 'ok'); go('rules'); })
+      .catch(e => toast('失败: ' + e.message, 'err'));
+  };
+
+  document.getElementById('btnSaveRule').onclick = async () => {
+    const yaml = document.getElementById('ruleBox').value;
+    try {
+      const r = await API.post('/api/rules', { file: activeFile, yaml });
+      document.getElementById('ruleMsg').innerHTML =
+        badge('已保存 · 当前 ' + r.rules + ' 条规则', 'badge-ok');
+      toast('规则已热重载', 'ok');
+    } catch (e) {
+      document.getElementById('ruleMsg').innerHTML = badge(e.message, 'badge-err');
+    }
+  };
+
+  document.getElementById('btnTest').onclick = async () => {
+    const body = {
+      url: document.getElementById('tUrl').value,
+      title: document.getElementById('tTitle').value,
+      server: document.getElementById('tServer').value,
+      body: document.getElementById('tBody').value,
+      status: 200, headers: {},
+    };
+    try {
+      const r = await API.post('/api/rules/test', body);
+      const out = document.getElementById('testResult');
+      out.innerHTML = `
+        <div class="row" style="margin-bottom:10px">
+          <span>归类：${badge(r.kind, r.dropped ? 'badge-err' : 'badge-accent')}</span>
+          <span>得分：<b class="mono">${(r.score || 0).toFixed(1)}</b></span>
+          ${r.dropped ? badge('将被丢弃', 'badge-err') : badge('保留', 'badge-ok')}
+        </div>
+        ${(r.hits || []).length ? `<table><thead><tr><th>规则</th><th>类型</th><th>分</th><th>说明</th></tr></thead><tbody>
+          ${r.hits.map(h => `<tr>
+            <td class="mono">${esc(h.id)}</td>
+            <td>${badge(h.kind, 'badge-accent')}</td>
+            <td class="mono" style="color:${h.score < 0 ? 'var(--err)' : 'var(--ok)'}">${h.score}</td>
+            <td style="font-size:12.5px;color:var(--ink-soft)">${esc(h.evidence)}</td>
+          </tr>`).join('')}
+        </tbody></table>` : '<p class="hint">没有规则命中</p>'}`;
+    } catch (e) { toast('测试失败: ' + e.message, 'err'); }
+  };
+}
+
+// ---------------- 端点 ----------------
+let epState = { kind: '', status: '', q: '', limit: 100, offset: 0, sel: new Set() };
+
+async function renderEndpoints(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let data;
+  try {
+    const qs = new URLSearchParams();
+    if (epState.kind) qs.set('kind', epState.kind);
+    if (epState.status) qs.set('status', epState.status);
+    if (epState.q) qs.set('q', epState.q);
+    qs.set('limit', epState.limit); qs.set('offset', epState.offset);
+    data = await API.get('/api/endpoints?' + qs.toString());
+  } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+  const items = data.items || [];
+  const allSel = items.length > 0 && items.every(e => epState.sel.has(e.id));
+
+  root.innerHTML = `
+  <div class="card">
+    <div class="row" style="margin-bottom:14px">
+      <input type="text" id="epQ" placeholder="搜索 URL / 模型…" value="${esc(epState.q)}" style="max-width:240px">
+      <select id="epKind" style="max-width:170px">
+        ${['', 'openai_compat', 'ollama', 'guest_session', 'register_flow', 'doc_assistant', 'float_widget', 'ai_customer_service']
+          .map(k => `<option value="${k}" ${epState.kind === k ? 'selected' : ''}>${k || '全部类型'}</option>`).join('')}
+      </select>
+      <select id="epStatus" style="max-width:140px">
+        ${['', 'alive', 'untested', 'degraded', 'dead']
+          .map(k => `<option value="${k}" ${epState.status === k ? 'selected' : ''}>${k || '全部状态'}</option>`).join('')}
+      </select>
+      <button class="btn btn-sm" id="epSearch">筛选</button>
+      <span class="spacer"></span>
+      <span class="hint">共 ${data.total} 条 · 已选 <b id="selCount">${epState.sel.size}</b></span>
+    </div>
+
+    <div class="row" id="bulkBar" style="margin-bottom:12px;${epState.sel.size ? '' : 'display:none'}">
+      <span class="hint">批量：</span>
+      <button class="btn btn-sm" data-bulk="recheck">复测</button>
+      <button class="btn btn-sm btn-primary" data-bulk="proxy">生成反代</button>
+      <button class="btn btn-sm" data-bulk="enable">标为可用</button>
+      <button class="btn btn-sm" data-bulk="disable">标为失效</button>
+      <button class="btn btn-sm btn-ghost" data-bulk="delete">删除</button>
+      <span class="spacer"></span>
+      <button class="btn btn-sm btn-ghost" id="selClear">清空选择</button>
+    </div>
+
+    <div class="table-wrap">
+    <table><thead><tr>
+      <th style="width:32px"><input type="checkbox" id="selAll" ${allSel ? 'checked' : ''}></th>
+      <th>#</th><th>端点</th><th>类型</th><th>鉴权</th><th>模型</th>
+      <th>状态</th><th>分</th><th>最后可用</th><th>操作</th>
+    </tr></thead><tbody>
+    ${items.length ? items.map(e => {
+      const stK = e.status === 'alive' ? 'badge-ok' : (e.status === 'dead' ? 'badge-err' : 'badge-warn');
+      const models = Array.isArray(e.models) ? e.models : [];
+      return `<tr>
+        <td><input type="checkbox" class="epSel" data-id="${e.id}" ${epState.sel.has(e.id) ? 'checked' : ''}></td>
+        <td class="mono">${e.id}</td>
+        <td class="mono" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+          <a href="javascript:void(0)" onclick="epDetail(${e.id})" title="${esc(e.url)}">${esc(e.url)}</a></td>
+        <td>${badge(e.kind, 'badge-accent')}</td>
+        <td class="mono">${esc(e.auth)}</td>
+        <td style="max-width:160px;font-size:12px;color:var(--ink-soft)">
+          ${models.length ? esc(models.slice(0, 2).join(', ')) + (models.length > 2 ? ` +${models.length - 2}` : '') : '–'}</td>
+        <td>${badge(e.status, stK)}</td>
+        <td class="mono">${(e.score || 0).toFixed(0)}</td>
+        <td class="mono" style="font-size:12px">${fmtTime(e.last_ok)}</td>
+        <td style="white-space:nowrap">
+          <button class="btn btn-sm" onclick="epRecheck(${e.id})">复测</button>
+          <button class="btn btn-sm" onclick="epPlay(${e.id})">对话</button>
+          <button class="btn btn-sm btn-primary" onclick="epProxy(${e.id})">反代</button>
+        </td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="10">
+      <div class="empty"><div class="empty-title">暂无端点</div>
+      <div>先跑一轮采集，或在「目标库」看原始目标</div></div></td></tr>`}
+    </tbody></table></div>
+
+    <div class="row" style="margin-top:12px;justify-content:space-between">
+      <button class="btn btn-sm" id="epPrev" ${epState.offset === 0 ? 'disabled' : ''}>← 上一页</button>
+      <span class="hint">第 ${Math.floor(epState.offset / epState.limit) + 1} 页</span>
+      <button class="btn btn-sm" id="epNext" ${epState.offset + epState.limit >= data.total ? 'disabled' : ''}>下一页 →</button>
+    </div>
+  </div>`;
+
+  const syncSel = () => {
+    document.getElementById('selCount').textContent = epState.sel.size;
+    document.getElementById('bulkBar').style.display = epState.sel.size ? '' : 'none';
+  };
+
+  document.querySelectorAll('.epSel').forEach(cb => {
+    cb.onchange = () => {
+      const id = parseInt(cb.dataset.id, 10);
+      cb.checked ? epState.sel.add(id) : epState.sel.delete(id);
+      syncSel();
+    };
+  });
+
+  document.getElementById('selAll').onchange = (ev) => {
+    items.forEach(e => ev.target.checked ? epState.sel.add(e.id) : epState.sel.delete(e.id));
+    document.querySelectorAll('.epSel').forEach(cb => {
+      cb.checked = ev.target.checked;
+    });
+    syncSel();
+  };
+
+  document.getElementById('selClear').onclick = () => {
+    epState.sel.clear();
+    document.querySelectorAll('.epSel').forEach(cb => cb.checked = false);
+    document.getElementById('selAll').checked = false;
+    syncSel();
+  };
+
+  document.querySelectorAll('[data-bulk]').forEach(b => {
+    b.onclick = async () => {
+      const action = b.dataset.bulk;
+      if (action === 'delete' && !confirm(`删除 ${epState.sel.size} 个端点？`)) return;
+      b.disabled = true;
+      const old = b.textContent;
+      b.textContent = '处理中…';
+      try {
+        const r = await API.post('/api/endpoints/bulk', {
+          ids: Array.from(epState.sel), action,
+        });
+        const ok = r.results.filter(x => x.ok).length;
+        toast(`${action}: 成功 ${ok}/${r.results.length}`, ok ? 'ok' : 'err');
+        const proxied = r.results.filter(x => x.instance_id);
+        if (proxied.length) {
+          toast(`已生成 ${proxied.length} 个反代实例，端口 ${proxied.map(p => p.port).join(', ')}`, 'ok');
+        }
+        if (action === 'delete') epState.sel.clear();
+        renderEndpoints(root);
+      } catch (e) { toast('失败: ' + e.message, 'err'); }
+      b.disabled = false; b.textContent = old;
+    };
+  });
+
+  const search = () => {
+    epState.q = document.getElementById('epQ').value.trim();
+    epState.kind = document.getElementById('epKind').value;
+    epState.status = document.getElementById('epStatus').value;
+    epState.offset = 0;
+    renderEndpoints(root);
+  };
+  document.getElementById('epSearch').onclick = search;
+  document.getElementById('epQ').onkeydown = e => { if (e.key === 'Enter') search(); };
+  document.getElementById('epPrev').onclick = () => {
+    epState.offset = Math.max(0, epState.offset - epState.limit); renderEndpoints(root);
+  };
+  document.getElementById('epNext').onclick = () => {
+    epState.offset += epState.limit; renderEndpoints(root);
+  };
+}
+
+async function epProxy(id) {
+  try {
+    const r = await API.post('/api/instances', { endpoint_id: id, protocol: 'auto', auto_start: true });
+    if (r.start && r.start.ok) {
+      toast(`反代已启动 :${r.port} (${r.protocol})`, 'ok');
+      go('instances');
+    } else {
+      toast('启动失败: ' + ((r.start && r.start.error) || '未知'), 'err');
+    }
+  } catch (e) { toast('失败: ' + e.message, 'err'); }
+}
+
+// ---------------- Playground ----------------
+async function epPlay(id) {
+  let info;
+  try { info = await API.get(`/api/endpoints/${id}/models`); } catch (e) { toast(e.message, 'err'); return; }
+  if (!info.models || !info.models.length) { toast('该端点没有模型记录', 'err'); return; }
+
+  const mask = document.createElement('div');
+  mask.className = 'drawer-mask';
+  const drawer = document.createElement('div');
+  drawer.className = 'drawer';
+  drawer.style.width = 'min(760px, 96vw)';
+  const close = () => { mask.remove(); drawer.remove(); };
+  mask.onclick = close;
+
+  drawer.innerHTML = `
+    <div class="card-head">
+      <div><h3 class="card-title">对话测试 #${id}</h3>
+      <p class="card-desc mono" style="font-size:11.5px">${esc(info.api_base)} · ${esc(info.protocol)}</p></div>
+      <button class="btn btn-sm btn-ghost" id="pgClose">✕</button>
+    </div>
+    <div class="field"><label>模型</label>
+      <select id="pgModel">${info.models.map(m => `<option>${esc(m)}</option>`).join('')}</select></div>
+    <div class="field"><label>提示词</label>
+      <textarea id="pgPrompt" style="min-height:90px">用一句话介绍你自己</textarea></div>
+    <div class="row">
+      <button class="btn btn-primary btn-sm" id="pgSend">发送</button>
+      <span id="pgStat" class="hint"></span>
+    </div>
+    <div style="margin-top:16px">
+      <div style="font-size:12px;color:var(--ink-faint);text-transform:uppercase;letter-spacing:.04em;margin-bottom:6px">回复</div>
+      <div id="pgOut" class="log" style="max-height:320px;white-space:pre-wrap">—</div>
+    </div>`;
+
+  document.body.appendChild(mask);
+  document.body.appendChild(drawer);
+  document.getElementById('pgClose').onclick = close;
+
+  document.getElementById('pgSend').onclick = async () => {
+    const btn = document.getElementById('pgSend');
+    const out = document.getElementById('pgOut');
+    const stat = document.getElementById('pgStat');
+    btn.disabled = true; out.textContent = '等待回复…'; stat.textContent = '';
+    try {
+      const r = await API.post('/api/playground/chat', {
+        endpoint_id: id,
+        model: document.getElementById('pgModel').value,
+        messages: [{ role: 'user', content: document.getElementById('pgPrompt').value }],
+      });
+      if (r.ok) {
+        out.textContent = r.content || '(空回复)';
+        stat.textContent = `${r.ms}ms`;
+      } else {
+        out.textContent = '错误: ' + (r.error || '未知');
+        stat.textContent = r.ms ? `${r.ms}ms` : '';
+      }
+    } catch (e) { out.textContent = '失败: ' + e.message; }
+    btn.disabled = false;
+  };
+}
+
+// ---------------- 反代实例 ----------------
+async function renderInstances(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let d;
+  try { d = await API.get('/api/instances'); } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+  const items = d.items || [];
+
+  root.innerHTML = `
+  <div class="card">
+    <div class="card-head">
+      <div><h3 class="card-title">反代实例</h3>
+      <p class="card-desc">把扫到的匿名端点包成你自己的 OpenAI / Anthropic / Gemini 兼容 API。</p></div>
+      <button class="btn btn-sm" id="instRefresh">刷新</button>
+    </div>
+    <div class="table-wrap">
+    <table><thead><tr>
+      <th>#</th><th>端口</th><th>上游</th><th>协议</th><th>状态</th><th>调用地址</th><th>操作</th>
+    </tr></thead><tbody>
+    ${items.length ? items.map(i => {
+      const stK = i.alive ? 'badge-ok' : (i.status === 'error' ? 'badge-err' : '');
+      return `<tr>
+        <td class="mono">${i.id}</td>
+        <td class="mono"><b>${i.port}</b></td>
+        <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(i.upstream)}">${esc(i.upstream)}</td>
+        <td>${badge(i.protocols || '–', 'badge-accent')}</td>
+        <td>${badge(i.alive ? 'running' : (i.status || 'stopped'), stK)}</td>
+        <td class="mono" style="font-size:12px">
+          ${i.alive ? `http://38.76.223.107:${i.port}/v1` : '–'}</td>
+        <td style="white-space:nowrap">
+          ${i.alive
+            ? `<button class="btn btn-sm" onclick="instStop(${i.id})">停止</button>
+               <button class="btn btn-sm" onclick="instLog(${i.id})">日志</button>`
+            : `<button class="btn btn-sm btn-primary" onclick="instStart(${i.id})">启动</button>`}
+          <button class="btn btn-sm" onclick="instChat(${i.id})">对话</button>
+          <button class="btn btn-sm btn-ghost" onclick="instDel(${i.id})">删除</button>
+        </td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="7">
+      <div class="empty"><div class="empty-title">还没有实例</div>
+      <div>去「端点」页选中一条，点「反代」或批量生成</div></div></td></tr>`}
+    </tbody></table></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">调用方式</h3></div>
+    <p class="card-desc">实例起来后，用任意 OpenAI SDK 指向它即可：</p>
+    <pre class="log" style="max-height:none;white-space:pre-wrap">from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://38.76.223.107:2300/v1",
+    api_key="727828mkW!",
+)
+
+r = client.chat.completions.create(
+    model="gemma3:4b",
+    messages=[{"role": "user", "content": "hi"}],
+)
+print(r.choices[0].message.content)</pre>
+  </div>`;
+
+  document.getElementById('instRefresh').onclick = () => renderInstances(root);
+}
+
+async function instStart(id) {
+  toast('启动中…');
+  try {
+    const r = await API.post(`/api/instances/${id}/start`);
+    toast(r.ok ? `已启动 :${r.port}` : ('失败: ' + (r.error || '')), r.ok ? 'ok' : 'err');
+    renderInstances(document.getElementById('content'));
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function instStop(id) {
+  try {
+    await API.post(`/api/instances/${id}/stop`);
+    toast('已停止', 'ok');
+    renderInstances(document.getElementById('content'));
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function instDel(id) {
+  if (!confirm('删除实例 #' + id + '？')) return;
+  try {
+    await API.del(`/api/instances/${id}`);
+    toast('已删除', 'ok');
+    renderInstances(document.getElementById('content'));
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function instLog(id) {
+  try {
+    const r = await API.get(`/api/instances/${id}/log`);
+    const mask = document.createElement('div');
+    mask.className = 'drawer-mask';
+    const drawer = document.createElement('div');
+    drawer.className = 'drawer';
+    const close = () => { mask.remove(); drawer.remove(); };
+    mask.onclick = close;
+    drawer.innerHTML = `
+      <div class="card-head"><h3 class="card-title">实例 #${id} 日志</h3>
+        <button class="btn btn-sm btn-ghost" id="lgClose">✕</button></div>
+      <pre class="log" style="max-height:none;white-space:pre-wrap">${esc(r.log || '(空)')}</pre>`;
+    document.body.appendChild(mask);
+    document.body.appendChild(drawer);
+    document.getElementById('lgClose').onclick = close;
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function instChat(id) {
+  // 复用 playground，走实例
+  const mask = document.createElement('div');
+  mask.className = 'drawer-mask';
+  const drawer = document.createElement('div');
+  drawer.className = 'drawer';
+  drawer.style.width = 'min(760px, 96vw)';
+  const close = () => { mask.remove(); drawer.remove(); };
+  mask.onclick = close;
+  drawer.innerHTML = `
+    <div class="card-head">
+      <div><h3 class="card-title">实例 #${id} 对话</h3>
+      <p class="card-desc">通过反代调用，验证协议转换是否正常</p></div>
+      <button class="btn btn-sm btn-ghost" id="pcClose">✕</button>
+    </div>
+    <div class="field"><label>模型</label><input type="text" id="pcModel" placeholder="gemma3:4b"></div>
+    <div class="field"><label>提示词</label>
+      <textarea id="pcPrompt" style="min-height:90px">Reply with exactly: OK</textarea></div>
+    <button class="btn btn-primary btn-sm" id="pcSend">发送</button>
+    <div id="pcOut" class="log" style="margin-top:14px;max-height:320px;white-space:pre-wrap">—</div>`;
+  document.body.appendChild(mask);
+  document.body.appendChild(drawer);
+  document.getElementById('pcClose').onclick = close;
+  document.getElementById('pcSend').onclick = async () => {
+    const out = document.getElementById('pcOut');
+    out.textContent = '等待…';
+    try {
+      const r = await API.post('/api/playground/chat', {
+        instance_id: id,
+        model: document.getElementById('pcModel').value || 'default',
+        messages: [{ role: 'user', content: document.getElementById('pcPrompt').value }],
+      });
+      out.textContent = r.ok ? (r.content || '(空)') : ('错误: ' + (r.error || ''));
+    } catch (e) { out.textContent = '失败: ' + e.message; }
+  };
+}
+
+async function epRecheck(id) {
+  toast('复测中…');
+  try {
+    const r = await API.post(`/api/endpoints/${id}/recheck`);
+    toast(r.ok ? `可用 · ${r.ms}ms` : `失败 · ${r.error || r.status}`, r.ok ? 'ok' : 'err');
+    if (currentPage === 'endpoints') renderEndpoints(document.getElementById('content'));
+  } catch (e) { toast('复测失败: ' + e.message, 'err'); }
+}
+
+async function epDetail(id) {
+  let e;
+  try { e = await API.get('/api/endpoints/' + id); } catch (err) { toast(err.message, 'err'); return; }
+  const mask = document.createElement('div');
+  mask.className = 'drawer-mask';
+  mask.onclick = () => { mask.remove(); drawer.remove(); };
+  const drawer = document.createElement('div');
+  drawer.className = 'drawer';
+  const models = Array.isArray(e.models) ? e.models : [];
+  drawer.innerHTML = `
+    <div class="card-head">
+      <h3 class="card-title">端点 #${e.id}</h3>
+      <button class="btn btn-sm btn-ghost" onclick="this.closest('.drawer').previousElementSibling.remove();this.closest('.drawer').remove()">✕</button>
+    </div>
+    <dl class="kv">
+      <dt>URL</dt><dd class="mono">${esc(e.url)}</dd>
+      <dt>API Base</dt><dd class="mono">${esc(e.api_base)}</dd>
+      <dt>类型</dt><dd>${badge(e.kind, 'badge-accent')}</dd>
+      <dt>鉴权</dt><dd class="mono">${esc(e.auth)}</dd>
+      <dt>状态</dt><dd>${badge(e.status)}</dd>
+      <dt>评分</dt><dd class="mono">${(e.score || 0).toFixed(1)}</dd>
+      <dt>上下文</dt><dd class="mono">${e.ctx_limit || '–'}</dd>
+      <dt>首次发现</dt><dd class="mono">${fmtTime(e.first_seen)}</dd>
+      <dt>最后可用</dt><dd class="mono">${fmtTime(e.last_ok)}</dd>
+      <dt>连续失败</dt><dd class="mono">${e.fail_count || 0}</dd>
+    </dl>
+    <h4 class="card-title" style="margin-top:20px">模型 (${models.length})</h4>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+      ${models.map(m => `<span class="badge mono">${esc(m)}</span>`).join('') || '<span class="hint">无</span>'}
+    </div>
+    <h4 class="card-title" style="margin-top:20px">复测记录</h4>
+    <div class="table-wrap" style="margin-top:8px">
+    <table><thead><tr><th>时间</th><th>结果</th><th>耗时</th></tr></thead><tbody>
+    ${(e.checks || []).map(c => `<tr>
+      <td class="mono" style="font-size:12px">${fmtTime(c.ts)}</td>
+      <td>${badge(c.ok ? 'OK' : 'FAIL', c.ok ? 'badge-ok' : 'badge-err')}</td>
+      <td class="mono">${c.ms || '–'}ms</td></tr>`).join('') ||
+      '<tr><td colspan="3" class="hint">暂无</td></tr>'}
+    </tbody></table></div>
+    <div class="row" style="margin-top:18px">
+      <button class="btn btn-sm" onclick="epRecheck(${e.id})">立即复测</button>
+      <button class="btn btn-sm" onclick="epPlay(${e.id})">对话测试</button>
+      <button class="btn btn-sm btn-primary" onclick="epProxy(${e.id})">生成反代</button>
+      <button class="btn btn-sm btn-ghost" onclick="epDelete(${e.id})">删除</button>
+    </div>`;
+  document.body.appendChild(mask);
+  document.body.appendChild(drawer);
+}
+
+async function epDelete(id) {
+  if (!confirm('确定删除端点 #' + id + '？')) return;
+  try {
+    await API.del('/api/endpoints/' + id);
+    document.querySelectorAll('.drawer-mask,.drawer').forEach(x => x.remove());
+    toast('已删除', 'ok');
+    if (currentPage === 'endpoints') renderEndpoints(document.getElementById('content'));
+  } catch (e) { toast('删除失败: ' + e.message, 'err'); }
+}
+
+// ---------------- 目标库 ----------------
+async function renderTargets(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let d;
+  try { d = await API.get('/api/targets?limit=200'); } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+  root.innerHTML = `
+  <div class="card">
+    <div class="card-head">
+      <div><h3 class="card-title">目标库</h3>
+      <p class="card-desc">共 ${d.total} 个原始目标（FOFA + 手工）</p></div>
+    </div>
+    <div class="table-wrap" style="max-height:640px">
+    <table><thead><tr><th>#</th><th>URL</th><th>IP</th><th>端口</th><th>来源</th><th>国家</th><th>发现时间</th></tr></thead><tbody>
+    ${(d.items || []).length ? d.items.map(t => `<tr>
+      <td class="mono">${t.id}</td>
+      <td class="mono" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(t.url)}">${esc(t.url)}</td>
+      <td class="mono">${esc(t.ip || '–')}</td>
+      <td class="mono">${t.port || '–'}</td>
+      <td>${badge(t.source || '–', 'badge-accent')}</td>
+      <td>${esc(t.country || '–')}</td>
+      <td class="mono" style="font-size:12px">${fmtTime(t.created_at)}</td>
+    </tr>`).join('') : `<tr><td colspan="7"><div class="empty"><div class="empty-title">空</div></div></td></tr>`}
+    </tbody></table></div>
+  </div>`;
+}
+
+// ---------------- 日志 ----------------
+let logFilter = { level: '', stage: '', limit: 300 };
+
+async function renderLogs(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let logs;
+  try {
+    const qs = new URLSearchParams({ limit: logFilter.limit });
+    if (logFilter.level) qs.set('level', logFilter.level);
+    if (logFilter.stage) qs.set('stage', logFilter.stage);
+    logs = await API.get('/api/logs?' + qs.toString());
+  } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+  root.innerHTML = `
+  <div class="card">
+    <div class="row" style="margin-bottom:14px">
+      <select id="logLevel" style="max-width:150px">
+        ${['', 'info', 'warn', 'error'].map(k => `<option value="${k}" ${logFilter.level === k ? 'selected' : ''}>${k || '全部级别'}</option>`).join('')}
+      </select>
+      <select id="logStage" style="max-width:160px">
+        ${['', 'start', 'collect', 'probe', 'fingerprint', 'adapt', 'store', 'done'].map(k => `<option value="${k}" ${logFilter.stage === k ? 'selected' : ''}>${k || '全部阶段'}</option>`).join('')}
+      </select>
+      <button class="btn btn-sm" id="logRefresh">刷新</button>
+      <span class="spacer"></span>
+      <span class="hint">${logs.length} 条</span>
+    </div>
+    <div class="log">
+      ${logs.length ? logs.map(l => `<div class="log-line">
+        <span class="log-time">${esc(String(l.ts || '').slice(11, 19))}</span>
+        <span class="log-lv ${esc(l.level)}">${esc((l.level || 'info').toUpperCase())}</span>
+        <span class="log-msg">${esc(l.msg)}</span>
+      </div>`).join('') : '<div class="hint">暂无日志</div>'}
+    </div>
+  </div>`;
+  const reload = () => {
+    logFilter.level = document.getElementById('logLevel').value;
+    logFilter.stage = document.getElementById('logStage').value;
+    renderLogs(root);
+  };
+  document.getElementById('logLevel').onchange = reload;
+  document.getElementById('logStage').onchange = reload;
+  document.getElementById('logRefresh').onclick = reload;
+}
+
+// ---------------- 知识库 ----------------
+let kbActive = 'INDEX.md';
+
+async function renderKb(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let d;
+  try { d = await API.get('/api/kb'); } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+  const files = d.files || [];
+  if (!files.find(f => f.path === kbActive) && files.length) kbActive = files[0].path;
+
+  root.innerHTML = `
+  <div class="grid" style="grid-template-columns: 280px minmax(0,1fr);align-items:start">
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">知识库</h3>
+        <button class="btn btn-sm" id="kbNew">+ 新建</button></div>
+      <p class="card-desc">逆向经验 / 注册机 / FOFA / 反代 / 目标清单</p>
+      <div id="kbList" style="margin-top:10px">
+        ${files.map(f => `<button class="nav-item ${f.path === kbActive ? 'active' : ''}"
+          data-path="${esc(f.path)}" title="${f.size} B">
+          <span class="ico">${f.path.endsWith('.md') ? '▤' : '◌'}</span>
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.path)}</span>
+        </button>`).join('') || '<div class="hint">空</div>'}
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <div><h3 class="card-title" id="kbName">${esc(kbActive)}</h3>
+        <p class="card-desc">Markdown / 纯文本，保存即生效</p></div>
+        <button class="btn btn-primary btn-sm" id="kbSave">保存</button>
+      </div>
+      <textarea id="kbBox" style="min-height:520px">加载中…</textarea>
+      <div id="kbMsg" class="hint"></div>
+    </div>
+  </div>`;
+
+  async function loadFile(path) {
+    kbActive = path;
+    document.getElementById('kbName').textContent = path;
+    document.querySelectorAll('#kbList .nav-item').forEach(b =>
+      b.classList.toggle('active', b.dataset.path === path));
+    try {
+      const r = await API.get('/api/kb/file?path=' + encodeURIComponent(path));
+      document.getElementById('kbBox').value = r.content;
+    } catch (e) { document.getElementById('kbBox').value = '// 读取失败: ' + e.message; }
+  }
+
+  document.querySelectorAll('#kbList .nav-item').forEach(b => {
+    b.onclick = () => loadFile(b.dataset.path);
+  });
+
+  document.getElementById('kbSave').onclick = async () => {
+    try {
+      await API.post('/api/kb/file', {
+        path: kbActive,
+        content: document.getElementById('kbBox').value,
+      });
+      document.getElementById('kbMsg').innerHTML = badge('已保存', 'badge-ok');
+      toast('知识库已保存', 'ok');
+    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  };
+
+  document.getElementById('kbNew').onclick = () => {
+    const p = prompt('新文件路径（如 findings/2026-12-08.md）');
+    if (!p) return;
+    API.post('/api/kb/file', { path: p, content: '# ' + p + '\n\n' })
+      .then(() => { toast('已创建', 'ok'); kbActive = p; renderKb(root); })
+      .catch(e => toast(e.message, 'err'));
+  };
+
+  if (kbActive) loadFile(kbActive);
+}
+
+// ---------------- 注册机 ----------------
+async function renderRegister(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let q, r, mp, cs;
+  try {
+    [q, r, mp, cs] = await Promise.all([
+      API.get('/api/register/queue'),
+      API.get('/api/recipes'),
+      API.get('/api/mail/providers'),
+      API.get('/api/captcha/status'),
+    ]);
+  } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+
+  root.innerHTML = `
+  <div class="grid grid-4" style="margin-bottom:16px">
+    <div class="metric"><div class="metric-label">待注册</div>
+      <div class="metric-value">${q.items.filter(x => !x.registered).length}</div></div>
+    <div class="metric"><div class="metric-label">已注册</div>
+      <div class="metric-value">${q.items.filter(x => x.registered).length}</div></div>
+    <div class="metric"><div class="metric-label">邮箱通道</div>
+      <div class="metric-value" style="font-size:20px">${mp.available.length}</div>
+      <div class="metric-sub">${mp.available.join(', ') || '无'}</div></div>
+    <div class="metric"><div class="metric-label">打码通道</div>
+      <div class="metric-value" style="font-size:20px">${cs.available.length}</div>
+      <div class="metric-sub">${cs.available.join(', ') || '无'}</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div><h3 class="card-title">注册队列</h3>
+      <p class="card-desc">register_flow 类型的端点，点「注册」跑配方自动建号拿 key。</p></div>
+      <button class="btn btn-sm" id="regRefresh">刷新</button>
+    </div>
+    <div class="table-wrap" style="max-height:400px">
+    <table><thead><tr><th>#</th><th>URL</th><th>类型</th><th>状态</th><th>邮箱</th><th>Key</th><th>操作</th></tr></thead><tbody>
+    ${q.items.length ? q.items.map(x => `<tr>
+      <td class="mono">${x.id}</td>
+      <td class="mono" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.url)}</td>
+      <td>${badge(x.kind, 'badge-accent')}</td>
+      <td>${badge(x.status)}</td>
+      <td class="mono" style="font-size:12px">${esc(x.email || '–')}</td>
+      <td>${x.has_key ? badge('有', 'badge-ok') : '–'}</td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-sm" onclick="regRun(${x.id})">注册</button>
+        <button class="btn btn-sm btn-ghost" onclick="regDry(${x.id})">试跑</button>
+      </td>
+    </tr>`).join('') : `<tr><td colspan="7"><div class="empty">
+      <div class="empty-title">队列为空</div>
+      <div>跑一轮扫描后，register_flow 类型会自动进这里</div></div></td></tr>`}
+    </tbody></table></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div><h3 class="card-title">注册配方</h3>
+      <p class="card-desc">每个站一个 YAML，不用改代码。存于 <code>recipes/</code>。</p></div>
+      <button class="btn btn-sm btn-primary" id="rcNew">+ 新配方</button>
+    </div>
+    <div class="table-wrap">
+    <table><thead><tr><th>文件</th><th>站点</th><th>匹配域名</th><th>步骤</th><th>验证</th><th>操作</th></tr></thead><tbody>
+    ${(r.items || []).length ? r.items.map(x => `<tr>
+      <td class="mono">${esc(x.file)}</td>
+      <td class="mono" style="font-size:12px">${esc(x.site)}</td>
+      <td class="mono" style="font-size:12px">${esc((x.match_hosts || []).join(', '))}</td>
+      <td class="mono">${x.steps}</td>
+      <td>${x.has_verify ? badge('有', 'badge-ok') : badge('无', 'badge-warn')}</td>
+      <td><button class="btn btn-sm" onclick="rcEdit('${esc(x.file)}')">编辑</button></td>
+    </tr>`).join('') : `<tr><td colspan="6"><div class="empty"><div class="empty-title">暂无配方</div></div></td></tr>`}
+    </tbody></table></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">邮箱池</h3>
+      <button class="btn btn-sm" id="mailTest">开一个测试邮箱</button></div>
+    <p class="card-desc">当前通道：${mp.available.map(x => badge(x, 'badge-accent')).join(' ') || '无'}</p>
+    <div id="mailOut" class="hint" style="margin-top:10px"></div>
+  </div>`;
+
+  document.getElementById('regRefresh').onclick = () => renderRegister(root);
+
+  document.getElementById('mailTest').onclick = async () => {
+    const out = document.getElementById('mailOut');
+    out.innerHTML = '<span class="spinner"></span> 创建中…';
+    try {
+      const r2 = await API.post('/api/mail/create', { provider: 'auto' });
+      out.innerHTML = r2.ok
+        ? `✅ ${badge(r2.provider, 'badge-accent')} <span class="mono">${esc(r2.address)}</span>`
+        : `❌ ${esc(r2.error)}`;
+    } catch (e) { out.textContent = '失败: ' + e.message; }
+  };
+
+  document.getElementById('rcNew').onclick = () => {
+    const name = prompt('配方文件名（如 mysite.yaml）');
+    if (!name) return;
+    const f = name.endsWith('.yaml') ? name : name + '.yaml';
+    const tpl = `site: "https://example.com"\nmatch_hosts: ["example.com"]\n\nsteps:\n  - goto: "/signup"\n  - fill: {selector: "input[name=email]", value: "{{email}}"}\n  - fill: {selector: "input[name=password]", value: "{{password}}"}\n  - click: "button[type=submit]"\n  - wait_email: {timeout: 150}\n  - fill: {selector: "input[name=code]", value: "{{code}}"}\n  - click: "button[type=submit]"\n  - wait: 3\n  - capture:\n      key: {selector: ".api-key", attr: "text"}\n\nverify:\n  url: "https://example.com/v1/models"\n  auth: {type: "bearer", value: "{{key}}"}\n`;
+    API.post('/api/recipes', { file: f, yaml: tpl })
+      .then(() => { toast('已创建 ' + f, 'ok'); renderRegister(root); })
+      .catch(e => toast(e.message, 'err'));
+  };
+}
+
+async function rcEdit(file) {
+  let d;
+  try { d = await API.get('/api/recipes/raw?file=' + encodeURIComponent(file)); }
+  catch (e) { toast(e.message, 'err'); return; }
+  const mask = document.createElement('div');
+  mask.className = 'drawer-mask';
+  const drawer = document.createElement('div');
+  drawer.className = 'drawer';
+  drawer.style.width = 'min(820px, 96vw)';
+  const close = () => { mask.remove(); drawer.remove(); };
+  mask.onclick = close;
+  drawer.innerHTML = `
+    <div class="card-head">
+      <div><h3 class="card-title">${esc(file)}</h3>
+      <p class="card-desc">保存后立即生效</p></div>
+      <button class="btn btn-sm btn-ghost" id="rcClose">✕</button>
+    </div>
+    <textarea id="rcBox" style="min-height:520px">${esc(d.yaml)}</textarea>
+    <div class="row" style="margin-top:12px">
+      <button class="btn btn-primary btn-sm" id="rcSave">保存</button>
+      <span id="rcMsg" class="hint"></span>
+    </div>`;
+  document.body.appendChild(mask);
+  document.body.appendChild(drawer);
+  document.getElementById('rcClose').onclick = close;
+  document.getElementById('rcSave').onclick = async () => {
+    try {
+      await API.post('/api/recipes', { file, yaml: document.getElementById('rcBox').value });
+      document.getElementById('rcMsg').innerHTML = badge('已保存', 'badge-ok');
+      toast('配方已保存', 'ok');
+    } catch (e) {
+      document.getElementById('rcMsg').innerHTML = badge(e.message, 'badge-err');
+    }
+  };
+}
+
+async function regDry(id) {
+  toast('试跑检查中…');
+  try {
+    const r = await API.post('/api/register/run', { endpoint_id: id, dry_run: true });
+    if (r.ok) toast(`配方 ${r.recipe} · ${r.steps} 步 · 邮箱[${r.mail.join(',')}] · 打码[${r.captcha.join(',')}]`, 'ok');
+    else toast('失败: ' + (r.error || ''), 'err');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function regRun(id) {
+  toast('注册中，可能需要 2-3 分钟…');
+  try {
+    const r = await API.post('/api/register/run', { endpoint_id: id });
+    const mask = document.createElement('div');
+    mask.className = 'drawer-mask';
+    const drawer = document.createElement('div');
+    drawer.className = 'drawer';
+    const close = () => { mask.remove(); drawer.remove(); };
+    mask.onclick = close;
+    drawer.innerHTML = `
+      <div class="card-head"><h3 class="card-title">注册结果 #${id}</h3>
+        <button class="btn btn-sm btn-ghost" id="rrClose">✕</button></div>
+      <div class="row" style="margin-bottom:12px">
+        ${badge(r.ok ? '成功' : '失败', r.ok ? 'badge-ok' : 'badge-err')}
+        <span class="hint">配方 ${esc(r.recipe || '–')} · 步骤 ${esc(r.step || '–')}</span>
+      </div>
+      ${r.email ? `<dl class="kv"><dt>邮箱</dt><dd class="mono">${esc(r.email)}</dd>
+        <dt>密码</dt><dd class="mono">${esc(r.password || '–')}</dd>
+        ${r.key ? `<dt>API Key</dt><dd class="mono">${esc(r.key)}</dd>` : ''}
+        </dl>` : ''}
+      ${r.error ? `<div class="card" style="border-left:3px solid var(--err)">${esc(r.error)}</div>` : ''}
+      ${r.verify ? `<h4 class="card-title" style="margin-top:16px">凭据验证</h4>
+        <pre class="log" style="white-space:pre-wrap">${esc(JSON.stringify(r.verify, null, 2))}</pre>` : ''}
+      <h4 class="card-title" style="margin-top:16px">执行日志</h4>
+      <pre class="log" style="max-height:300px;white-space:pre-wrap">${esc((r.logs || []).join('\n') || '(空)')}</pre>`;
+    document.body.appendChild(mask);
+    document.body.appendChild(drawer);
+    document.getElementById('rrClose').onclick = close;
+    toast(r.ok ? '注册成功' : '注册失败', r.ok ? 'ok' : 'err');
+  } catch (e) { toast('失败: ' + e.message, 'err'); }
+}
+
+// ---------------- 打码槽 ----------------
+async function renderCaptcha(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let st;
+  try { st = await API.get('/api/captcha/status'); } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+
+  root.innerHTML = `
+  <div class="card">
+    <div class="card-head">
+      <div><h3 class="card-title">打码工具槽</h3>
+      <p class="card-desc">统一接口已预留。填 key 或填自定义 URL 就能用，不用改代码。</p></div>
+      <span class="badge ${st.available.length ? 'badge-ok' : 'badge-warn'}">
+        可用：${st.available.join(', ') || '无'}</span>
+    </div>
+
+    <div class="grid grid-2">
+      <div class="field"><label>主通道</label>
+        <select id="cpProvider">
+          ${st.slots.map(s => `<option value="${s}" ${st.provider === s ? 'selected' : ''}>${s}</option>`).join('')}
+        </select></div>
+      <div class="field"><label>启用</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="cpEnabled" ${st.enabled ? 'checked' : ''}> 开启</label></div>
+    </div>
+
+    <p class="card-desc" style="margin-top:8px">下面是各通道的凭据。填哪个就启用哪个，留空则不启用。</p>
+
+    <div class="grid grid-2" style="margin-top:12px">
+      <div class="field"><label>YesCaptcha client_key</label>
+        <input type="text" id="cpYes" placeholder="留空不启用"></div>
+      <div class="field"><label>CapSolver api_key</label>
+        <input type="text" id="cpCap" placeholder="留空不启用"></div>
+      <div class="field"><label>2Captcha api_key</label>
+        <input type="text" id="cpTwo" placeholder="留空不启用"></div>
+      <div class="field"><label>Anti-Captcha api_key</label>
+        <input type="text" id="cpAnti" placeholder="留空不启用"></div>
+    </div>
+
+    <div class="card" style="background:var(--bg-sunken);margin-top:8px">
+      <h4 class="card-title" style="font-size:14px">自定义 HTTP 打码接口</h4>
+      <p class="card-desc">你自己的服务：POST 图片 base64，返回 JSON。</p>
+      <div class="grid grid-2">
+        <div class="field"><label>URL</label>
+          <input type="text" id="cpUrl" placeholder="https://your-solver/solve"></div>
+        <div class="field"><label>结果字段路径</label>
+          <input type="text" id="cpPath" value="${esc((st.config || {}).result_path || 'data.text')}" placeholder="data.text"></div>
+      </div>
+      <p class="hint">请求体：<code>{"image": "<base64>"}</code>（字段名可改）</p>
+    </div>
+
+    <div class="row" style="margin-top:16px">
+      <button class="btn btn-primary btn-sm" id="cpSave">保存配置</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">连通性测试</h3></div>
+    <div class="grid grid-3">
+      <div class="field"><label>类型</label>
+        <select id="ctType">
+          <option value="turnstile">turnstile</option>
+          <option value="recaptcha">recaptcha</option>
+          <option value="hcaptcha">hcaptcha</option>
+        </select></div>
+      <div class="field"><label>Site Key</label>
+        <input type="text" id="ctKey" placeholder="0x4AAAAAAA..."></div>
+      <div class="field"><label>页面 URL</label>
+        <input type="text" id="ctUrl" placeholder="https://example.com/signup"></div>
+    </div>
+    <button class="btn btn-sm" id="ctRun">测试打码</button>
+    <pre id="ctOut" class="log" style="margin-top:12px;max-height:200px;white-space:pre-wrap">—</pre>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">人工打码队列</h3></div>
+    <p class="card-desc">provider=manual 时，截图落在 <code>data/captcha/</code>，在这里输入答案。</p>
+    <div id="manualList" class="hint">暂无待处理截图</div>
+  </div>`;
+
+  document.getElementById('cpSave').onclick = async () => {
+    try {
+      await API.post('/api/config', { patch: {
+        'captcha.enabled': document.getElementById('cpEnabled').checked,
+        'captcha.provider': document.getElementById('cpProvider').value,
+        'captcha.yescaptcha.client_key': document.getElementById('cpYes').value.trim(),
+        'captcha.capsolver.api_key': document.getElementById('cpCap').value.trim(),
+        'captcha.2captcha.api_key': document.getElementById('cpTwo').value.trim(),
+        'captcha.anticaptcha.api_key': document.getElementById('cpAnti').value.trim(),
+        'captcha.custom.url': document.getElementById('cpUrl').value.trim(),
+        'captcha.custom.result_path': document.getElementById('cpPath').value.trim(),
+      }});
+      toast('打码配置已保存', 'ok');
+      renderCaptcha(root);
+    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  };
+
+  document.getElementById('ctRun').onclick = async () => {
+    const out = document.getElementById('ctOut');
+    out.textContent = '测试中…';
+    try {
+      const r = await API.post('/api/captcha/test', {
+        type: document.getElementById('ctType').value,
+        site_key: document.getElementById('ctKey').value,
+        url: document.getElementById('ctUrl').value,
+      });
+      out.textContent = JSON.stringify(r, null, 2);
+    } catch (e) { out.textContent = '失败: ' + e.message; }
+  };
+}
+
+// ---------------- 设置 ----------------
+async function renderSettings(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let cfg, sch;
+  try {
+    [cfg, sch] = await Promise.all([API.get('/api/config'), API.get('/api/schedule')]);
+  } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+  const sc = cfg.schedule || {};
+  const pr = cfg.probe || {};
+  const ui = cfg.ui || {};
+
+  root.innerHTML = `
+  <div class="grid grid-2">
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">调度</h3></div>
+      <div class="field">
+        <label>启用每日定时</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="schEnabled" ${sc.enabled ? 'checked' : ''}> 开启
+        </label>
+      </div>
+      <div class="field"><label>Cron 表达式</label>
+        <input type="text" id="schCron" value="${esc(sc.cron || '0 0 * * *')}"></div>
+      <div class="field"><label>时区</label>
+        <input type="text" id="schTz" value="${esc(sc.timezone || 'Asia/Shanghai')}"></div>
+      <p class="hint">当前下次运行：<b>${esc(sch.next_run ? fmtTime(sch.next_run) : '未调度')}</b></p>
+      <button class="btn btn-primary btn-sm" id="btnSaveSch" style="margin-top:10px">保存调度</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">探活参数</h3></div>
+      <div class="grid grid-2">
+        <div class="field"><label>并发数</label>
+          <input type="number" id="prConc" value="${pr.concurrency || 24}"></div>
+        <div class="field"><label>超时(秒)</label>
+          <input type="number" id="prTimeout" value="${pr.timeout || 12}"></div>
+      </div>
+      <div class="field">
+        <label>跟随重定向</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="prRedir" ${pr.follow_redirects ? 'checked' : ''}> 开启
+        </label>
+      </div>
+      <div class="field">
+        <label>校验 TLS 证书</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="prTls" ${pr.verify_tls ? 'checked' : ''}> 开启（自签站会失败）
+        </label>
+      </div>
+      <button class="btn btn-primary btn-sm" id="btnSaveProbe" style="margin-top:6px">保存探活参数</button>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <div class="card-head"><h3 class="card-title">通知</h3>
+      <button class="btn btn-sm" id="btnTestNotify">发测试消息</button></div>
+    <p class="card-desc">QQ 官方机器人。当前目标：
+      ${((cfg.qqbot && cfg.qqbot.targets) || []).map(t =>
+        badge(`${t.label || ''} (${t.kind})`, 'badge-accent')).join(' ') || '未配置'}</p>
+    <div class="grid grid-2" style="margin-top:12px">
+      <div class="field"><label>日报</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="npDaily" ${(cfg.notify_policy || {}).daily_report ? 'checked' : ''}> 每日推送</label></div>
+      <div class="field"><label>新端点</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="npNew" ${(cfg.notify_policy || {}).new_endpoints ? 'checked' : ''}> 发现即推</label></div>
+    </div>
+    <button class="btn btn-primary btn-sm" id="btnSaveNotify">保存通知策略</button>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <div class="card-head">
+      <div><h3 class="card-title">原始配置（YAML）</h3>
+      <p class="card-desc">高级编辑：直接改 config.yaml，保存后热重载。慎改结构。</p></div>
+      <button class="btn btn-sm" id="btnLoadRaw">加载</button>
+    </div>
+    <textarea id="rawBox" style="min-height:280px" placeholder="点「加载」读取当前 YAML"></textarea>
+    <div class="row" style="margin-top:12px">
+      <button class="btn btn-primary btn-sm" id="btnSaveRaw">保存 YAML</button>
+      <span class="hint">保存前会校验 YAML 语法</span>
+    </div>
+  </div>`;
+
+  document.getElementById('btnSaveSch').onclick = async () => {
+    try {
+      await API.post('/api/config', { patch: {
+        'schedule.enabled': document.getElementById('schEnabled').checked,
+        'schedule.cron': document.getElementById('schCron').value.trim(),
+        'schedule.timezone': document.getElementById('schTz').value.trim(),
+      }});
+      toast('调度已保存', 'ok');
+      renderSettings(root);
+    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  };
+
+  document.getElementById('btnSaveProbe').onclick = async () => {
+    try {
+      await API.post('/api/config', { patch: {
+        'probe.concurrency': parseInt(document.getElementById('prConc').value, 10) || 24,
+        'probe.timeout': parseInt(document.getElementById('prTimeout').value, 10) || 12,
+        'probe.follow_redirects': document.getElementById('prRedir').checked,
+        'probe.verify_tls': document.getElementById('prTls').checked,
+      }});
+      toast('探活参数已保存', 'ok');
+    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  };
+
+  document.getElementById('btnSaveNotify').onclick = async () => {
+    try {
+      await API.post('/api/config', { patch: {
+        'notify_policy.daily_report': document.getElementById('npDaily').checked,
+        'notify_policy.new_endpoints': document.getElementById('npNew').checked,
+      }});
+      toast('通知策略已保存', 'ok');
+    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  };
+
+  document.getElementById('btnTestNotify').onclick = async () => {
+    try {
+      const r = await API.post('/api/notify/test');
+      toast(r.ok ? '已发送' : ('发送失败: ' + (r.error || '')), r.ok ? 'ok' : 'err');
+    } catch (e) { toast('失败: ' + e.message, 'err'); }
+  };
+
+  document.getElementById('btnLoadRaw').onclick = async () => {
+    try {
+      const r = await API.get('/api/config/raw');
+      document.getElementById('rawBox').value = r.yaml;
+      toast('已加载', 'ok');
+    } catch (e) { toast('加载失败: ' + e.message, 'err'); }
+  };
+
+  document.getElementById('btnSaveRaw').onclick = async () => {
+    const yaml = document.getElementById('rawBox').value;
+    try {
+      await API.post('/api/config/raw', { yaml });
+      toast('配置已保存并重载', 'ok');
+      renderSettings(root);
+    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  };
+}
+
+// ---------------- 运行状态轮询 ----------------
+let runTimer = null;
+
+async function pollRun() {
+  try {
+    const s = await API.get('/api/run/status');
+    const el = document.getElementById('runIndicator');
+    const btn = document.getElementById('btnRun');
+    if (s.running) {
+      el.innerHTML = `<span class="spinner"></span> ${esc(s.stage || '运行中')}`;
+      btn.disabled = true;
+      btn.textContent = '运行中…';
+    } else {
+      if (btn.disabled) {
+        el.textContent = '';
+        btn.disabled = false;
+        btn.textContent = '▶ 立即运行';
+        // 跑完刷新当前页
+        if (PAGES[currentPage]) PAGES[currentPage].render(document.getElementById('content'));
+      }
+    }
+    const st = await API.get('/api/stats');
+    const setT = (id, v) => { const n = document.getElementById(id); if (n) n.textContent = v; };
+    setT('s-targets', st.targets);
+    setT('s-endpoints', st.endpoints);
+    setT('s-alive', st.endpoints_alive);
+  } catch (e) { /* ignore */ }
+}
+
+// ---------------- 初始化 ----------------
+function init() {
+  if (!API.token) {
+    API.token = '727828mkW!';
+    localStorage.setItem('wh_token', API.token);
+  }
+
+  document.querySelectorAll('.nav-item[data-page]').forEach(b => {
+    b.onclick = () => go(b.dataset.page);
+  });
+
+  document.getElementById('btnRun').onclick = async () => {
+    try {
+      await API.post('/api/run');
+      toast('已启动');
+      pollRun();
+    } catch (e) { toast('启动失败: ' + e.message, 'err'); }
+  };
+
+  document.getElementById('btnTheme').onclick = () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('wh_theme', next);
+  };
+
+  const savedTheme = localStorage.getItem('wh_theme');
+  if (savedTheme) document.documentElement.setAttribute('data-theme', savedTheme);
+
+  const hash = (location.hash || '#dashboard').slice(1);
+  go(PAGES[hash] ? hash : 'dashboard');
+
+  pollRun();
+  runTimer = setInterval(pollRun, 4000);
+}
+
+document.addEventListener('DOMContentLoaded', init);
