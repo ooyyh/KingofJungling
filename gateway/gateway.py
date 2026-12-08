@@ -154,6 +154,8 @@ def discover() -> list[dict]:
     out: list[dict] = []
     c = db()
     try:
+        # IA 端点数量大但死亡率高，只取有 chat_verified/ctx 实测的 + 限量抽样
+        IA_LIMIT = int(STATE.get("ia_limit", 300))
         # 1. 注册凭据（最高优先）
         for r in c.execute(
                 "SELECT c.id,c.platform,c.api_key,c.meta,c.quota_num,c.quota_type,"
@@ -181,41 +183,72 @@ def discover() -> list[dict]:
                 "protocol": "openai",
                 "priority": 100,
                 "quota_num": r["quota_num"] or meta.get("ctx_tokens") or 0,
-                # quota_type:
-                #   one_time    一次性额度（用完就没）→ 预算制，省着用
-                #   periodic    周期性额度（每天/每月重置）→ 按窗口用，重置后回血
-                #   unlimited   不限量/无鉴权 → 不设预算
                 "quota_type": qt if qt in ("one_time", "periodic") else
                               ("unlimited" if qt == "unlimited" else "one_time"),
                 "hour_cap": 100_000,
             })
 
-        # 2. 无鉴权端点
+        # 2. 无鉴权端点（活跃 + 网关曾经验证过的优先；IA 大池子限量）
         covered = {r["endpoint_id"] for r in c.execute(
             "SELECT endpoint_id FROM instances WHERE status='running' "
             "AND endpoint_id IS NOT NULL")}
-        for r in c.execute(
-                "SELECT id,api_base,url,meta FROM endpoints "
-                "WHERE status='alive' AND auth='none' "
-                "AND api_base IS NOT NULL AND api_base!=''"):
-            if r["id"] in covered:
-                continue
+
+        def _mk(r_row, source: str):
             meta = {}
             try:
-                meta = json.loads(r["meta"] or "{}")
+                meta = json.loads(r_row["meta"] or "{}")
             except Exception:
                 pass
             proto = meta.get("protocol") or "openai"
-            base = (r["api_base"] or r["url"]).rstrip("/")
+            base = (r_row["api_base"] or r_row["url"]).rstrip("/")
+            score = int(r_row["score"] or 0)
+            pri = 50 if source != "intelligence_agencies" else (
+                70 if meta.get("chat_verified") else 55)
             out.append({
-                "id": f"ep:{r['id']}",
+                "id": f"ep:{r_row['id']}",
                 "channel": _channel_name(base),
                 "type": "endpoint",
                 "base": base,
                 "api_key": "",
                 "protocol": proto,
-                "priority": 50,
+                "priority": pri,
+                "quota_type": "unlimited",
+                "score": score,
             })
+
+        # 2a. 非 IA 来源全收
+        for r in c.execute(
+                "SELECT id,api_base,url,meta,score FROM endpoints "
+                "WHERE status='alive' AND auth='none' "
+                "AND COALESCE(source,'')!='intelligence_agencies' "
+                "AND api_base IS NOT NULL AND api_base!=''"):
+            if r["id"] in covered:
+                continue
+            _mk(r, "other")
+
+        # 2b. IA 来源: chat_verified 全收 + 其余按 score 限量
+        ia_verified = list(c.execute(
+            "SELECT id,api_base,url,meta,score FROM endpoints "
+            "WHERE status='alive' AND auth='none' "
+            "AND source='intelligence_agencies' "
+            "AND (meta LIKE '%\"chat_verified\": true%' "
+            "     OR meta LIKE '%high_availability%') "
+            "AND api_base IS NOT NULL AND api_base!=''"))
+        for r in ia_verified:
+            if r["id"] in covered:
+                continue
+            _mk(r, "intelligence_agencies")
+        ia_rest = list(c.execute(
+            "SELECT id,api_base,url,meta,score FROM endpoints "
+            "WHERE status='alive' AND auth='none' "
+            "AND source='intelligence_agencies' "
+            "AND api_base IS NOT NULL AND api_base!='' "
+            "ORDER BY score DESC LIMIT ?", (IA_LIMIT,)))
+        seen_ids = {r["id"] for r in ia_verified}
+        for r in ia_rest:
+            if r["id"] in seen_ids or r["id"] in covered:
+                continue
+            _mk(r, "intelligence_agencies")
 
         # 3. 反代实例（兼容期保留）
         for r in c.execute(
@@ -742,11 +775,20 @@ def _stream(body: dict, model: str):
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
+_hc_running = threading.Event()
+
+
 def _bg_loop(interval: int):
     while True:
         try:
             sync_upstreams()
-            health_check()
+            # 防重入：上一轮还没跑完就跳过
+            if not _hc_running.is_set():
+                _hc_running.set()
+                try:
+                    health_check()
+                finally:
+                    _hc_running.clear()
         except Exception:
             pass
         time.sleep(max(30, interval))
@@ -757,12 +799,15 @@ def main():
     p.add_argument("--port", type=int, default=2399)
     p.add_argument("--key", default="727828mkW!")
     p.add_argument("--check-interval", type=int, default=300)
+    p.add_argument("--ia-limit", type=int, default=300)
     a = p.parse_args()
     STATE["key"] = a.key
     STATE["port"] = a.port
+    STATE["ia_limit"] = a.ia_limit
     _breaker_load()
     sync_upstreams()
-    health_check()
+    # 初始健康检查放后台（300+ 上游会阻塞端口启动）
+    threading.Thread(target=health_check, daemon=True).start()
     threading.Thread(target=_bg_loop, args=(a.check_interval,), daemon=True).start()
     print(f"[gateway] :{a.port} · {len(UPSTREAMS)} upstreams · "
           f"{len({u['channel'] for u in UPSTREAMS.values()})} channels", flush=True)

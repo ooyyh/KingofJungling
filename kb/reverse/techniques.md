@@ -15,3 +15,17 @@
 - **last_seen**: 2026-12-08 15:24
 - **fp**: `15051a56d8`
 
+
+## Intelligence_Agencies 资产源接入（2026-12-08）
+
+- **source**: https://github.com/ooyyh/Intelligence_Agencies
+- **imported**: 2702
+
+**教训**: github.com/ooyyh/Intelligence_Agencies 的 data/latest 是已验证资产金矿: llm_nodes 2984 个 noauth 节点 / relay_verified chat 已验 / ctx_ollama_test 带实测上下文。导入策略: 只取 noauth（用户明确只要免鉴权直接用的），chat_verified 优先，IA 池网关限量 300 防启动阻塞
+
+**下次**: 每天增量导入: python -m app.ia_import（GitHub 拉最新）
+- **count**: 1
+- **first_seen**: 2026-12-08 16:10
+- **last_seen**: 2026-12-08 16:10
+- **fp**: `3d16c5428c`
+
