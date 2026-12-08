@@ -381,7 +381,7 @@ def register(ctx: dict) -> None:
             r = ad.openai_chat(ep.get("api_base") or ep["url"], m, prompt=prompt)
         return r
 
-    @tool("notify_qq", "发 QQ 消息给用户", {"text": "markdown 或纯文本内容"})
+    @tool("notify_qq", "发 QQ 消息给用户（主动推送）", {"text": "markdown 或纯文本内容"})
     def _notify_qq(text: str = ""):
         from notify.qqbot import QQNotifier
         n = QQNotifier.from_config(get_cfg())
@@ -389,6 +389,67 @@ def register(ctx: dict) -> None:
             return {"ok": False, "error": "未配置 QQ 目标"}
         res = n.send_markdown(text)
         return {"ok": any(r.get("ok") for r in res), "results": res}
+
+    @tool("list_credentials", "列出注册拿到的账号/凭据（平台/邮箱/key/余额/状态）",
+          {"status": "可选 active/invalid/unknown", "limit": "默认 30"},
+          readonly=True)
+    def _list_credentials(status: str = "", limit: int = 30):
+        sql = ("SELECT c.id,c.platform,c.email,c.quota,c.status,c.created_at,"
+               "c.checked_at,e.url AS endpoint_url FROM credentials c "
+               "LEFT JOIN endpoints e ON e.id=c.endpoint_id WHERE 1=1")
+        params: list[Any] = []
+        if status:
+            sql += " AND c.status=?"; params.append(status)
+        sql += " ORDER BY c.id DESC LIMIT ?"; params.append(int(limit))
+        rows = db.query(sql, params)
+        for r in rows:
+            if r.get("email"):
+                at = r["email"].find("@")
+                if at > 2:
+                    r["email"] = r["email"][:2] + "***" + r["email"][at:]
+        return {"ok": True, "count": len(rows), "items": rows}
+
+    @tool("delete_credential", "删除一条凭据", {"credential_id": "凭据 id"})
+    def _delete_credential(credential_id: int = 0):
+        db.execute("DELETE FROM credentials WHERE id=?", (int(credential_id),))
+        return {"ok": True}
+
+    @tool("check_credential", "验证凭据是否还有效（真调一次 /v1/models）",
+          {"credential_id": "凭据 id"})
+    def _check_credential(credential_id: int = 0):
+        cr = db.one(
+            "SELECT c.*, e.api_base FROM credentials c "
+            "LEFT JOIN endpoints e ON e.id=c.endpoint_id WHERE c.id=?",
+            (int(credential_id),))
+        if not cr:
+            return {"ok": False, "error": "凭据不存在"}
+        base = (cr.get("api_base") or "").rstrip("/")
+        if not base:
+            return {"ok": False, "error": "无 api_base"}
+        try:
+            r = requests.get(base + "/v1/models", headers={
+                "Authorization": f"Bearer {cr['api_key']}"}, timeout=20, verify=False)
+            ok = r.status_code == 200
+            status = "active" if ok else ("invalid" if r.status_code in (401, 403) else "unknown")
+            db.execute("UPDATE credentials SET status=?, checked_at=? WHERE id=?",
+                       (status, time.strftime("%Y-%m-%dT%H:%M:%S"), int(credential_id)))
+            return {"ok": ok, "status": status, "http": r.status_code}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @tool("gateway_status", "聚合网关状态（单入口路由 + 上游健康）", {}, readonly=True)
+    def _gateway_status():
+        try:
+            r = requests.get("http://127.0.0.1:2399/health", timeout=8)
+            return {"ok": True, "gateway": r.json()}
+        except Exception as e:
+            return {"ok": False, "error": f"网关未运行: {type(e).__name__}"}
+
+    @tool("reap_now", "立即跑保活巡检（实例拉活 + 端点复测 + 凭据验证）", {})
+    def _reap_now():
+        pl = ctx["pipeline"]
+        pl.cfg = get_cfg()
+        return {"ok": True, "result": pl.stage_reap()}
 
     @tool("register_endpoint", "对 register_flow 端点跑注册配方自动建号",
           {"endpoint_id": "端点 id", "dry_run": "true 只检查不执行"})

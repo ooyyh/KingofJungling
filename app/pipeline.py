@@ -6,6 +6,8 @@ import json
 import time
 from typing import Any, Callable
 
+import requests
+
 from . import adapters, collectors, config as cfgmod, fingerprint, prober
 from .db import DB, now
 
@@ -297,6 +299,206 @@ class Pipeline:
         if started:
             self.stats["auto_instances"] = started
 
+    # ---------- ⑩ 自动注册（register_flow 端点 → 账号/key） ----------
+    def stage_register(self) -> list[dict]:
+        stage = "register"
+        rc = self.cfg.get("auto_register") or {}
+        if not rc.get("enabled"):
+            self.stats["registered"] = 0
+            return []
+
+        from .registrar import Registrar, find_recipe, load_recipes
+        recipes = load_recipes()
+        if not recipes:
+            self.log("无注册配方，跳过自动注册", "warn", stage)
+            self.stats["registered"] = 0
+            return []
+
+        max_new = int(rc.get("max_per_day", 5))
+        candidates = self.db.query(
+            "SELECT id,url,api_base,kind,meta FROM endpoints "
+            "WHERE (kind='register_flow' OR auth='signup') "
+            "AND COALESCE(registered,0)=0 AND status!='dead' "
+            "ORDER BY score DESC LIMIT ?", (max_new * 3,))
+        self.log(f"注册候选 {len(candidates)} 个（今日上限 {max_new}）", "info", stage)
+
+        reg = Registrar(self.cfg.get("register") or {})
+        made: list[dict] = []
+        for ep in candidates:
+            if len(made) >= max_new:
+                break
+            recipe = find_recipe(ep["url"], recipes)
+            if not recipe:
+                continue
+            self.log(f"尝试注册 {ep['url']}（配方 {recipe.get('_file')}）", "info", stage)
+            try:
+                out = reg.run(recipe)
+            except Exception as e:
+                self.log(f"注册异常 {ep['url']}: {e}", "error", stage)
+                continue
+
+            if out.get("ok"):
+                key = out.get("key") or out.get("token") or ""
+                platform = (ep["url"] or "").split("//")[-1].split("/")[0]
+                self.db.upsert("credentials", {
+                    "endpoint_id": ep["id"],
+                    "platform": platform,
+                    "email": out.get("email"),
+                    "password": out.get("password"),
+                    "api_key": key,
+                    "cookies": json.dumps(out.get("cookies") or {}, ensure_ascii=False),
+                    "status": "active" if key else "unknown",
+                    "source": "auto",
+                    "recipe": recipe.get("_file"),
+                    "checked_at": now(),
+                    "created_at": now(),
+                    "meta": json.dumps({"steps": out.get("step")},
+                                       ensure_ascii=False),
+                }, ["platform", "email"])
+                self.db.execute(
+                    "UPDATE endpoints SET registered=1, registered_at=?, auth=?, "
+                    "status='alive', last_ok=? WHERE id=?",
+                    (now(), "apikey" if key else "session", now(), ep["id"]))
+                made.append(dict(out))
+                self.log(f"✅ 注册成功 {platform} {out.get('email')}", "info", stage)
+
+                # 有 key 就立即验证
+                if key and recipe.get("verify"):
+                    v = reg.verify(recipe, out)
+                    if v.get("ok"):
+                        self.log(f"凭据验证通过 {platform}", "info", stage)
+                        self.db.execute(
+                            "UPDATE credentials SET status='active' WHERE platform=? AND email=?",
+                            (platform, out.get("email")))
+                    else:
+                        self.log(f"凭据验证失败 {platform}: {v.get('error') or v.get('status')}",
+                                 "warn", stage)
+                        self.db.execute(
+                            "UPDATE credentials SET status='unknown', meta=? "
+                            "WHERE platform=? AND email=?",
+                            (json.dumps({"verify": str(v)[:500]}, ensure_ascii=False),
+                             platform, out.get("email")))
+            else:
+                self.log(f"注册失败 {ep['url']} @{out.get('step')}: {out.get('error')}",
+                         "warn", stage)
+                # 标记已试，避免每天重复撞同一个死配方
+                self.db.execute(
+                    "UPDATE endpoints SET registered=-1, registered_at=? WHERE id=?",
+                    (now(), ep["id"]))
+
+        self.stats["registered"] = len(made)
+        self.stats["register_ok"] = len(made)
+        return made
+
+    # ---------- ⑪ 保活巡检（端点复测 + 凭据余额 + 实例拉活） ----------
+    def stage_reap(self) -> dict:
+        stage = "reap"
+        from . import adapters as ad
+
+        # 1. 实例拉活
+        revived = 0
+        try:
+            from . import instances as inst
+            rt = self.cfg.get("runtime") or {}
+            rows = self.db.query(
+                "SELECT id,port,pid,status,upstream FROM instances")
+            for r in rows:
+                alive = inst.is_alive(int(r.get("pid") or 0))
+                if r["status"] == "running" and not alive:
+                    if rt.get("auto_restart", True):
+                        st = inst.start(self.db, r["id"], self.cfg)
+                        if st.get("ok"):
+                            revived += 1
+                            self.log(f"实例 :{r['port']} 已自动拉活", "warn", stage)
+                    else:
+                        self.db.execute(
+                            "UPDATE instances SET status='stopped', pid=NULL WHERE id=?",
+                            (r["id"],))
+                        self.log(f"实例 :{r['port']} 挂了（不自动重启）", "warn", stage)
+        except Exception as e:
+            self.log(f"巡检实例异常: {e}", "error", stage)
+
+        # 2. alive 端点抽查复测（最多 30 个，优先最近没查的）
+        checked = dead = 0
+        rows = self.db.query(
+            "SELECT id,api_base,url,kind,models,meta,fail_count FROM endpoints "
+            "WHERE status='alive' AND last_ok IS NOT NULL "
+            "ORDER BY COALESCE(last_checked,'') ASC LIMIT 30")
+        for ep in rows:
+            try:
+                models = json.loads(ep.get("models") or "[]")
+            except Exception:
+                models = []
+            if not models:
+                continue
+            meta = {}
+            try:
+                meta = json.loads(ep.get("meta") or "{}")
+            except Exception:
+                pass
+            proto = meta.get("protocol") or ("ollama" if ep["kind"] == "ollama" else "openai")
+            res = ad.chat_test(ep.get("api_base") or ep["url"], models[0],
+                               protocol=proto, timeout=60)
+            checked += 1
+            ok = bool(res.get("ok"))
+            fails = int(ep.get("fail_count") or 0)
+            if ok:
+                self.db.execute(
+                    "UPDATE endpoints SET status='alive', fail_count=0, "
+                    "last_ok=?, last_checked=? WHERE id=?",
+                    (now(), now(), ep["id"]))
+            else:
+                fails += 1
+                dead += 1
+                status = "dead" if fails >= 3 else "degraded"
+                self.db.execute(
+                    "UPDATE endpoints SET status=?, fail_count=?, last_checked=? WHERE id=?",
+                    (status, fails, now(), ep["id"]))
+                self.log(f"端点失联 {ep['url']} 连败 {fails} 次", "warn", stage)
+
+        # 3. 凭据有效性（有 key 的调 /v1/models）
+        cred_ok = cred_bad = 0
+        for cr in self.db.query(
+                "SELECT c.id,c.api_key,c.platform,e.api_base FROM credentials c "
+                "LEFT JOIN endpoints e ON e.id=c.endpoint_id "
+                "WHERE c.api_key IS NOT NULL AND c.api_key!='' "
+                "AND c.status IN ('active','unknown') LIMIT 20"):
+            base = (cr.get("api_base") or "").rstrip("/")
+            if not base:
+                continue
+            try:
+                r = requests.get(base + "/v1/models",
+                                 headers={"Authorization": f"Bearer {cr['api_key']}"},
+                                 timeout=20, verify=False)
+                if r.status_code == 200:
+                    cred_ok += 1
+                    self.db.execute(
+                        "UPDATE credentials SET status='active', checked_at=? WHERE id=?",
+                        (now(), cr["id"]))
+                elif r.status_code in (401, 403):
+                    cred_bad += 1
+                    self.db.execute(
+                        "UPDATE credentials SET status='invalid', checked_at=? WHERE id=?",
+                        (now(), cr["id"]))
+                    self.log(f"凭据失效 {cr['platform']}", "warn", stage)
+                else:
+                    self.db.execute(
+                        "UPDATE credentials SET status='unknown', checked_at=? WHERE id=?",
+                        (now(), cr["id"]))
+            except Exception:
+                pass
+
+        out = {
+            "instances_revived": revived,
+            "endpoints_checked": checked,
+            "endpoints_dead": dead,
+            "creds_ok": cred_ok,
+            "creds_bad": cred_bad,
+        }
+        self.stats.update(out)
+        self.log(f"巡检完成 {json.dumps(out, ensure_ascii=False)}", "info", stage)
+        return out
+
     # ---------- 全流程 ----------
     def run_all(self, on_stage: Callable | None = None) -> dict:
         self.run_id = self.db.start_run()
@@ -313,11 +515,14 @@ class Pipeline:
             kept = self.stage_fingerprint(probes_all); notify("fingerprint")
             eps = self.stage_adapt_verify(kept); notify("adapt")
             self.stage_store(targets, probes_all, eps); notify("store")
+            registered = self.stage_register(); notify("register")
+            self.stage_reap(); notify("reap")
 
             self.stats["elapsed_s"] = round(time.time() - t0, 1)
             self.db.finish_run(self.run_id, "ok", self.stats)
             self.log("=== 运行完成 ===", "info", "done", self.stats)
-            return {"ok": True, "run_id": self.run_id, "stats": self.stats}
+            return {"ok": True, "run_id": self.run_id, "stats": self.stats,
+                    "registered": registered}
         except Exception as e:
             self.stats["elapsed_s"] = round(time.time() - t0, 1)
             self.db.finish_run(self.run_id, "failed", self.stats, str(e))

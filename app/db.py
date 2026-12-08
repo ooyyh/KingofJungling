@@ -113,6 +113,26 @@ CREATE TABLE IF NOT EXISTS endpoint_checks (
 );
 CREATE INDEX IF NOT EXISTS idx_epc ON endpoint_checks(endpoint_id, ts DESC);
 
+CREATE TABLE IF NOT EXISTS credentials (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  endpoint_id INTEGER REFERENCES endpoints(id) ON DELETE SET NULL,
+  platform    TEXT,                            -- 站点名/域名
+  email       TEXT,
+  password    TEXT,
+  api_key     TEXT,
+  cookies     TEXT,                            -- JSON
+  quota       TEXT,                            -- 余额描述
+  quota_num   REAL,                            -- 数字余额
+  status      TEXT DEFAULT 'active',           -- active/low/exhausted/invalid/unknown
+  source      TEXT DEFAULT 'auto',             -- auto/manual
+  recipe      TEXT,
+  checked_at  TEXT,
+  created_at  TEXT NOT NULL,
+  meta        TEXT,
+  UNIQUE(platform, email)
+);
+CREATE INDEX IF NOT EXISTS idx_cred_status ON credentials(status, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS instances (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   endpoint_id INTEGER REFERENCES endpoints(id) ON DELETE SET NULL,
@@ -178,8 +198,44 @@ class DB:
             if not cur:
                 c.execute("INSERT INTO meta(k,v) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
             c.commit()
+            self._migrate(c)
         finally:
             c.close()
+
+    def _migrate(self, c: sqlite3.Connection) -> None:
+        """增量迁移：老库补表补列。"""
+        import sqlite3 as s3
+        # v1 -> v2: credentials 表
+        tables = {r[0] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "credentials" not in tables:
+            c.execute("""CREATE TABLE credentials (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              endpoint_id INTEGER,
+              platform TEXT, email TEXT, password TEXT, api_key TEXT,
+              cookies TEXT, quota TEXT, quota_num REAL,
+              status TEXT DEFAULT 'active', source TEXT DEFAULT 'auto',
+              recipe TEXT, checked_at TEXT, created_at TEXT NOT NULL, meta TEXT,
+              UNIQUE(platform, email))""")
+        # 给 credentials 补可能缺的列
+        for col, ddl in [("quota_num", "REAL"), ("source", "TEXT DEFAULT 'auto'"),
+                         ("recipe", "TEXT"), ("checked_at", "TEXT")]:
+            try:
+                cols = {r[1] for r in c.execute("PRAGMA table_info(credentials)").fetchall()}
+                if col not in cols:
+                    c.execute(f"ALTER TABLE credentials ADD COLUMN {col} {ddl}")
+            except Exception:
+                pass
+        # v2 -> v3: endpoints 加 registered / registered_at
+        try:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(endpoints)").fetchall()}
+            for col, ddl in [("registered", "INTEGER DEFAULT 0"),
+                             ("registered_at", "TEXT")]:
+                if col not in cols:
+                    c.execute(f"ALTER TABLE endpoints ADD COLUMN {col} {ddl}")
+        except Exception:
+            pass
+        c.commit()
 
     # ---- helpers ----
     def execute(self, sql: str, params: Iterable = ()) -> sqlite3.Cursor:

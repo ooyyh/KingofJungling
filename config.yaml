@@ -43,18 +43,24 @@ fofa:
 collectors:
   fofa:
     enabled: true
-    # 目标：能真出端点的查询（存活率优先，命中量其次）
+    # 三类目标：① 无鉴权端点 ② 本地部署 ③ 注册送额度平台（用户核心诉求）
     queries:
+      # --- 注册送额度平台（register_flow 优先）---
+      - 'body="free trial" && body="api key" && status_code="200"'
+      - 'body="sign up" && body="free credits"'
+      - 'body="get started free" && body="api key"'
+      - 'body="openrouter" || body="siliconflow" || body="aihubmix"'
+      - 'body="302.ai" || body="api2d" || body="ohmygpt" || body="burn.hair"'
+      # --- 无鉴权端点 ---
       - 'body="Ollama is running" && status_code="200"'
       - 'body="/api/tags" && body="/api/generate" && status_code="200"'
       - 'body="OmniRoute" && body="AI Gateway"'
-      - 'body="open-webui" && status_code="200"'
-      - 'body="lobe-chat" || body="librechat"'
-      - 'body="one-api" || body="new-api"'
-      - 'body="dify" || body="fastgpt"'
       - 'body="/v1/chat/completions" && status_code="200"'
-      - 'body="anythingllm" || body="localai"'
-      - 'body="gpt4free" || body="g4f"'
+      # --- 自建面板（可注册）---
+      - 'body="open-webui" && status_code="200"'
+      - 'body="one-api" || body="new-api"'
+      - 'body="lobe-chat" || body="librechat"'
+      - 'body="dify" || body="fastgpt"'
   github:
     enabled: false
     queries: []
@@ -99,6 +105,17 @@ catalog:
     context: 15
     stream: 10
     tools: 10
+
+# ===== QQ ↔ Agent 桥（QQ 私聊直接操控平台）=====
+qq_agent:
+  enabled: true
+  # 谁能操控（openid 白名单，空 = 任何人）
+  allowed_openids:
+    - "C61FCD0B3771B9635C569599E48D8E27"   # 八方（打野大王）
+    - "BFF4A7C06697EEDCF509E1DE3E1CEFDF"   # 八方（Jarvis）
+  max_concurrent: 2
+  # QQ 里发这些 = 快捷命令
+  # /status 状态   /reset 开新会话   其他文本直接进 Agent
 
 # ===== AI 管理 Agent =====
 agent:
@@ -157,6 +174,20 @@ captcha:
     result_path: data.text
     token_field: ""
 
+# ===== 自动注册（每天跑完扫描后自动建号）=====
+auto_register:
+  enabled: true
+  max_per_day: 5              # 每天最多注册新账号数（防风控）
+  only_with_recipe: true      # 只有配方匹配的才自动跑
+
+# ===== 聚合网关（单入口自动路由）=====
+gateway:
+  enabled: true
+  port: 2399
+  api_key: "727828mkW!"
+  check_interval: 300         # 上游健康检查间隔（秒）
+
+# ===== 保活 =====
 runtime:
   port_range:
     - 2300
@@ -170,6 +201,7 @@ runtime:
     - gemini
   auto_start_new: true
   max_instances: 20
+  auto_restart: true          # 实例挂了自动拉活
 
 ui:
   host: 0.0.0.0

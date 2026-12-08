@@ -434,12 +434,12 @@ rules:
         - body: "ai agent for support"
 
   # ============================================================
-  # 七、需注册 / 免费额度（交给注册机）
+  # 七、需注册 / 免费额度（交给注册机）—— 用户核心诉求，高分
   # ============================================================
   - id: free_tier_signup
     kind: register_flow
-    score: 45
-    evidence: 新用户注册送免费额度
+    score: 75
+    evidence: 注册送免费额度（通用）
     match:
       all:
         - any:
@@ -447,13 +447,75 @@ rules:
             - body: "free credits"
             - body: "free tokens"
             - body: "sign up for free"
+            - body: "get started free"
             - body: "免费额度"
             - body: "免费试用"
+            - body: "送额度"
         - any:
             - body: "api key"
             - body: "get started"
             - body: "create account"
             - body: "获取密钥"
+
+  - id: openrouter_like
+    kind: register_flow
+    score: 85
+    evidence: OpenRouter 型聚合市场（注册送额度）
+    match:
+      all:
+        - any:
+            - body: "openrouter"
+            - title: "openrouter"
+        - any:
+            - body: "api key"
+            - body: "credits"
+            - body: "models"
+
+  - id: siliconflow_like
+    kind: register_flow
+    score: 82
+    evidence: SiliconFlow 型（注册送额度）
+    match:
+      any:
+        - body: "siliconflow"
+        - body: "硅基流动"
+        - title: "siliconflow"
+
+  - id: relay_panel
+    kind: register_flow
+    score: 80
+    evidence: API 中转/分发站（注册送额度）
+    match:
+      all:
+        - any:
+            - body: "302.ai"
+            - body: "api2d"
+            - body: "ohmygpt"
+            - body: "burn.hair"
+            - body: "aihubmix"
+            - body: "api 中转"
+            - body: "llm proxy platform"
+        - any:
+            - body: "sign up"
+            - body: "register"
+            - body: "注册"
+
+  - id: trial_platform
+    kind: register_flow
+    score: 70
+    evidence: 明确的试用平台特征
+    match:
+      all:
+        - any:
+            - body: "start your free trial"
+            - body: "try free"
+            - body: "no credit card required"
+            - body: "start trial"
+        - any:
+            - body: "chat"
+            - body: "completion"
+            - body: "model"
+            - body: "api"
 
   # ============================================================
   # 八、辅助信号（低分，只做加分）
