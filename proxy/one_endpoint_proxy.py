@@ -57,7 +57,13 @@ def _check(authorization: str | None, x_api_key: str | None):
 
 
 def _up(path: str) -> str:
-    return STATE["upstream"].rstrip("/") + path
+    """拼上游 URL。自动处理 upstream 已带 /v1 的情况。"""
+    base = STATE["upstream"].rstrip("/")
+    p = path if path.startswith("/") else "/" + path
+    # upstream 已含 /v1，且 path 也以 /v1 开头 -> 去重
+    if base.endswith("/v1") and p.startswith("/v1/"):
+        return base + p[3:]
+    return base + p
 
 
 # ---------------- 健康 ----------------
@@ -176,6 +182,13 @@ def _openai_once(body: dict):
     u = d.get("usage") or {}
     STATE["tokens_in"] += int(u.get("prompt_tokens") or 0)
     STATE["tokens_out"] += int(u.get("completion_tokens") or 0)
+    # 空内容标记出来，方便上层判断
+    try:
+        c = (d.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        if not str(c).strip():
+            d["_wh_empty"] = True
+    except Exception:
+        pass
     return JSONResponse(d)
 
 
@@ -199,39 +212,70 @@ def _openai_stream(body: dict):
 def _ollama_once(body: dict, model: str):
     payload = _to_ollama_chat(body)
     payload["stream"] = False
-    r = requests.post(_up("/api/chat"), json=payload, timeout=300,
-                      verify=False, headers={"User-Agent": UA,
-                                             "Content-Type": "application/json"})
-    if r.status_code != 200:
+    # 空回复时放宽限制重试一次
+    for attempt, opts in enumerate([
+        payload["options"],
+        {"num_predict": max(128, int(payload["options"].get("num_predict") or 128))},
+    ]):
+        payload["options"] = opts
+        r = requests.post(_up("/api/chat"), json=payload, timeout=300,
+                          verify=False, headers={"User-Agent": UA,
+                                                 "Content-Type": "application/json"})
+        content = ""
+        if r.status_code == 200:
+            d = r.json()
+            content = (d.get("message") or {}).get("content") or d.get("response") or ""
+            if str(content).strip():
+                pin = int(d.get("prompt_eval_count") or 0)
+                pout = int(d.get("eval_count") or 0)
+                STATE["tokens_in"] += pin
+                STATE["tokens_out"] += pout
+                return JSONResponse({
+                    "id": f"chatcmpl-wh-{int(time.time()*1000)}",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": str(content)},
+                        "finish_reason": d.get("done_reason") or "stop",
+                    }],
+                    "usage": {"prompt_tokens": pin, "completion_tokens": pout,
+                              "total_tokens": pin + pout},
+                })
         # 退到 /api/generate
-        r = requests.post(_up("/api/generate"), json={
+        r2 = requests.post(_up("/api/generate"), json={
             "model": model, "prompt": payload["prompt"], "stream": False,
-            "options": payload["options"],
+            "options": opts,
         }, timeout=300, verify=False, headers={"User-Agent": UA,
                                                "Content-Type": "application/json"})
-    if r.status_code != 200:
-        STATE["errors"] += 1
-        return JSONResponse({"error": {"message": (r.text or "")[:500],
-                                       "type": "upstream_error"}}, status_code=r.status_code)
-    d = r.json()
-    content = (d.get("message") or {}).get("content") or d.get("response") or ""
-    pin = int(d.get("prompt_eval_count") or 0)
-    pout = int(d.get("eval_count") or 0)
-    STATE["tokens_in"] += pin
-    STATE["tokens_out"] += pout
-    return JSONResponse({
-        "id": f"chatcmpl-wh-{int(time.time()*1000)}",
-        "object": "chat.completion",
-        "created": int(time.time()),
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": content},
-            "finish_reason": d.get("done_reason") or "stop",
-        }],
-        "usage": {"prompt_tokens": pin, "completion_tokens": pout,
-                  "total_tokens": pin + pout},
-    })
+        if r2.status_code == 200:
+            d2 = r2.json()
+            c2 = d2.get("response") or (d2.get("message") or {}).get("content") or ""
+            if str(c2).strip():
+                pin = int(d2.get("prompt_eval_count") or 0)
+                pout = int(d2.get("eval_count") or 0)
+                STATE["tokens_in"] += pin
+                STATE["tokens_out"] += pout
+                return JSONResponse({
+                    "id": f"chatcmpl-wh-{int(time.time()*1000)}",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": str(c2)},
+                        "finish_reason": d2.get("done_reason") or "stop",
+                    }],
+                    "usage": {"prompt_tokens": pin, "completion_tokens": pout,
+                              "total_tokens": pin + pout},
+                })
+
+    STATE["errors"] += 1
+    last = r2 if 'r2' in dir() else r
+    return JSONResponse({"error": {"message": "上游返回空内容",
+                                   "type": "empty_upstream"}},
+                        status_code=502)
 
 
 def _ollama_stream(body: dict, model: str):
