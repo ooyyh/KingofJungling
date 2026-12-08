@@ -138,11 +138,17 @@ def _do_run():
             n = QQNotifier.from_config(cfg)
             if n.targets and cfg.get("notify_policy", {}).get("daily_report", True):
                 st = res.get("stats", {})
-                md = (f"# 🎯 打野日报\n\n"
+                md = (f"# 打野日报\n\n"
                       f"- 采集 **{st.get('collected', 0)}**\n"
                       f"- 存活 **{st.get('alive', 0)}**\n"
                       f"- 保留 **{st.get('kept', 0)}**\n"
-                      f"- 新增端点 **{st.get('new_endpoints', 0)}**\n"
+                      f"- 新端点 **{st.get('new_endpoints', 0)}**"
+                      f"（可用 {st.get('new_verified', 0)}）\n"
+                      f"- 新注册账号 **{st.get('registered', 0)}**\n"
+                      f"- 自动反代 **{st.get('auto_instances', 0)}**\n"
+                      f"- 巡检: 拉活 {st.get('instances_revived', 0)}"
+                      f" / 失联 {st.get('endpoints_dead', 0)}"
+                      f" / 凭据失效 {st.get('creds_bad', 0)}\n"
                       f"- 耗时 **{st.get('elapsed_s', 0)}s**\n")
                 n.send_markdown(md)
         except Exception:

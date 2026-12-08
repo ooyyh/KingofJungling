@@ -120,14 +120,14 @@ qq_agent:
 # ===== AI 管理 Agent =====
 agent:
   enabled: true
-  # 用哪个模型当大脑（可以指向任意反代实例或外部 API）
-  upstream: "http://127.0.0.1:2301/v1"   # 反代实例地址（带 /v1）
-  model: "qwen2.5:14b"                    # 该实例上的模型名
-  protocol: openai                        # openai / ollama
-  api_key: "727828mkW!"                   # 实例的 admin key
-  max_tokens: 2048
+  # Agent 大脑（hub.oaifree.com 走 Responses 协议，chat/completions 被客户端检测拦）
+  upstream: "https://hub.oaifree.com/v1"
+  model: "deepseek-v4.1-flash"
+  protocol: responses
+  api_key: "ah-6371dd0c9d3fa739c94650babfc0015000c9b03b40a81966f8cf894f930d140e"
+  max_tokens: 4096
   temperature: 0.1
-  max_steps: 8
+  max_steps: 10
 
 # ===== 注册机（P4）=====
 register:

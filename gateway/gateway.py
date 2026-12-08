@@ -77,7 +77,7 @@ def discover() -> list[dict]:
     out: list[dict] = []
     c = db()
     try:
-        # 反代实例
+        # 反代实例（代理对外统一 OpenAI 协议，协议转换在代理内部完成）
         for r in c.execute(
                 "SELECT id,port,upstream,protocols FROM instances "
                 "WHERE status='running'"):
@@ -87,7 +87,7 @@ def discover() -> list[dict]:
                 "name": f"inst{r['id']}:{r['port']}",
                 "base": f"http://127.0.0.1:{r['port']}/v1",
                 "api_key": STATE["key"],
-                "protocol": (r["protocols"] or "openai").split(",")[0] or "openai",
+                "protocol": "openai",
             })
         # 注册凭据（有 key 的）
         for r in c.execute(
@@ -104,11 +104,16 @@ def discover() -> list[dict]:
                 "api_key": r["api_key"],
                 "protocol": "openai",
             })
-        # 无鉴权端点
+        # 无鉴权端点（排除已有反代实例覆盖的，避免同一上游重复进池）
+        covered = {r["endpoint_id"] for r in c.execute(
+            "SELECT endpoint_id FROM instances WHERE status='running' "
+            "AND endpoint_id IS NOT NULL")}
         for r in c.execute(
                 "SELECT id,api_base,meta FROM endpoints "
                 "WHERE status='alive' AND auth='none' "
                 "AND api_base IS NOT NULL AND api_base!=''"):
+            if r["id"] in covered:
+                continue
             meta = {}
             try:
                 meta = json.loads(r["meta"] or "{}")
@@ -132,7 +137,7 @@ def discover() -> list[dict]:
 def refresh_models(up: dict) -> list[str]:
     """拉一个上游的模型列表。"""
     headers = {"User-Agent": UA, "Accept": "application/json"}
-    if up["api_key"] and up["id"].startswith("cred:"):
+    if up.get("api_key"):
         headers["Authorization"] = f"Bearer {up['api_key']}"
     try:
         if up["protocol"] == "ollama":
