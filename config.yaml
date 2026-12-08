@@ -40,6 +40,31 @@ fofa:
   page_size: 100
   max_pages: 1
 
+# ===== 代理池（探活/注册/网关可选走，遇验证码先换代理）=====
+proxies:
+  enabled: false                # 总开关
+  strategy: round_robin         # round_robin / random / sticky(注册场景)
+  timeout: 8                    # 代理验活超时(秒)
+  check_interval: 600           # 自动验活间隔(秒)
+  revive_after: 600             # 死代理静置多久后复活重测(秒)
+  allow_direct: true            # 代理全挂时是否允许直连兜底
+  register:
+    use_proxy: true             # 注册流程走代理
+    retry_on_captcha: true      # 遇图形验证码/403 先换代理再试
+  probe:
+    use_proxy: false            # 探活走代理（量大，默认关省流量）
+  gateway:
+    use_proxy: false            # 网关调上游走代理
+  # --- 来源 1: 手工静态列表 ---
+  static:
+    list: []
+    # - "http://user:pass@1.2.3.4:8080"
+    # - "socks5://5.6.7.8:1080"
+  # --- 来源 2: 订阅接口（返回文本一行一个）---
+  api: []
+    # - url: "https://your-proxy-api/get?num=50"
+    #   timeout: 20
+
 # ===== FOFA MCP（独立 500次/天，翻页免费，优先用这个）=====
 fofa_mcp:
   url: "https://fofa.as3.cc.cd/mcp"

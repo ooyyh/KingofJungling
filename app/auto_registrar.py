@@ -213,15 +213,35 @@ class MailChannel:
 # 站点探测 + 学习
 # ============================================================
 class SiteProbe:
-    """探测一个站的注册流程，产出 profile。"""
+    """探测一个站的注册流程，产出 profile。支持代理池。"""
 
-    def __init__(self, base: str, log: ProbeLog | None = None):
+    def __init__(self, base: str, log: ProbeLog | None = None,
+                 pool=None):
         self.base = base.rstrip("/")
         if not self.base.startswith("http"):
             self.base = "https://" + self.base
         self.log = log or (lambda m: None)
         self.S = requests.Session()
         self.S.headers.update(UA)
+        self.pool = pool  # 可选 ProxyPool
+
+    def _get(self, url: str, timeout: int = 15) -> requests.Response:
+        if self.pool and self.pool.enabled:
+            return self.pool.request("GET", url, timeout=timeout,
+                                     headers=UA)
+        return requests.get(url, timeout=timeout, verify=False, headers=UA)
+
+    def _post(self, url: str, json_body: dict, timeout: int = 15,
+              origin: str = "") -> requests.Response:
+        H = {**UA, "Content-Type": "application/json"}
+        if origin:
+            H["Origin"] = origin
+            H["Referer"] = origin + "/"
+        if self.pool and self.pool.enabled:
+            return self.pool.request("POST", url, json=json_body,
+                                     timeout=timeout, headers=H)
+        return requests.post(url, json=json_body, timeout=timeout,
+                             verify=False, headers=H)
 
     def profile(self) -> dict:
         """返回注册 profile:
@@ -352,8 +372,11 @@ class AutoRegistrar:
     def __init__(self, cfg: dict | None = None, db=None):
         self.cfg = cfg or {}
         self.db = db
+        from .proxypool import get_pool
+        self.pool = get_pool(self.cfg if self.cfg.get("proxies") else None)
 
-    def register(self, url: str, on_log: ProbeLog | None = None) -> dict:
+    def register(self, url: str, on_log: ProbeLog | None = None,
+                 use_proxy: bool | None = None) -> dict:
         log = on_log or (lambda m: None)
         base = url.rstrip("/")
         if not base.startswith("http"):
@@ -362,19 +385,37 @@ class AutoRegistrar:
         self.base = base
         self.host = host
 
+        # 代理池
+        if use_proxy is None:
+            use_proxy = bool((self.cfg.get("register") or {}).get("use_proxy",
+                                                                  True))
+        pool = self.pool if (use_proxy and self.pool and self.pool.enabled) else None
+        if pool:
+            pool.load()
+            log(f"代理池: {pool.status().get('alive', 0)} 个可用")
+
         # 1. 已学配方？
         profile = load_learned(host)
         if profile:
             log(f"用已学配方（{profile.get('learned_at', '')[:10]}）")
             profile = profile.get("profile") or profile
         else:
-            probe = SiteProbe(base, log)
+            probe = SiteProbe(base, log, pool=pool)
             profile = probe.profile()
             if profile.get("mode") == "unknown":
                 return {"ok": False, "url": base, "error":
                         "无法识别注册流程（无邮箱码/直接注册端点），需要 Playwright 兜底"}
 
         mode = profile.get("mode")
+        # 需要打码/被风控 → 先换代理重试一轮
+        if profile.get("needs_captcha") and pool:
+            log("检测到验证码/风控 → 换代理重探")
+            probe = SiteProbe(base, log, pool=pool)
+            profile2 = probe.profile()
+            if not profile2.get("needs_captcha"):
+                profile = profile2
+                log("换代理后验证码消失了")
+
         # 2. 开邮箱
         try:
             box = MailChannel(log).create()
@@ -386,9 +427,9 @@ class AutoRegistrar:
 
         # 3. 执行
         if mode == "email_code":
-            out = self._do_email_code(profile, box, username, password, log)
+            out = self._do_email_code(profile, box, username, password, log, pool)
         elif mode == "direct":
-            out = self._do_direct(profile, box, username, password, log)
+            out = self._do_direct(profile, box, username, password, log, pool)
         else:
             out = {"ok": False, "error": f"模式 {mode} 待实现（需 Playwright）"}
 
@@ -405,15 +446,26 @@ class AutoRegistrar:
 
     # ---------- 邮箱码模式 ----------
     def _do_email_code(self, pf: dict, box: MailChannel, name: str,
-                       password: str, log: ProbeLog) -> dict:
+                       password: str, log: ProbeLog, pool=None) -> dict:
         S = requests.Session()
         S.headers.update({**UA, "Content-Type": "application/json",
                           "Origin": self.base, "Referer": self.base + "/"})
         B = self.base
+        sticky = f"reg:{self.host}"
 
-        # 发码
-        r = S.post(B + pf["send_code"], timeout=30, verify=False,
-                   json={"email": box.address})
+        def _post(url: str, json_body: dict, timeout: int = 30) -> requests.Response:
+            if pool and pool.enabled:
+                return pool.request("POST", url, json=json_body, sticky_key=sticky,
+                                    timeout=timeout, headers=S.headers)
+            return S.post(url, json=json_body, timeout=timeout, verify=False)
+
+        # 发码（失败换代理重试一次）
+        r = _post(B + pf["send_code"], {"email": box.address})
+        if r.status_code == 403 or "captcha" in (r.text or "").lower() \
+                or "turnstile" in (r.text or "").lower():
+            if pool and pool.enabled:
+                log("发码被风控 → 换代理重试")
+                r = _post(B + pf["send_code"], {"email": box.address})
         if r.status_code not in (200, 201, 204):
             return {"ok": False, "step": "send_code", "email": box.address,
                     "error": f"{r.status_code}: {(r.text or '')[:200]}"}
@@ -428,7 +480,7 @@ class AutoRegistrar:
         # 注册（字段自适应: 先标准四字段，失败按报错补）
         fields = {"name": name, "email": box.address,
                   "password": password, "code": code}
-        r = S.post(B + pf["register"], timeout=30, verify=False, json=fields)
+        r = _post(B + pf["register"], fields)
         if r.status_code == 422:
             err = (r.text or "")
             m = re.search(r"missing field `(\w+)`", err)
@@ -438,20 +490,20 @@ class AutoRegistrar:
                          "password_confirm": password, "invite": "",
                          "invitation": "", "referral": ""}.get(f, "")
                 fields[f] = guess
-                r = S.post(B + pf["register"], timeout=30, verify=False, json=fields)
+                r = _post(B + pf["register"], fields)
         if r.status_code not in (200, 201):
             # 去掉 name 试 username 变体
             if "username" in (r.text or "").lower() and "username" not in fields:
                 fields["username"] = name
-                r = S.post(B + pf["register"], timeout=30, verify=False, json=fields)
+                r = _post(B + pf["register"], fields)
         if r.status_code not in (200, 201):
             return {"ok": False, "step": "register", "email": box.address,
                     "error": f"{r.status_code}: {(r.text or '')[:250]}"}
         log("注册成功")
 
         # 登录
-        r = S.post(B + pf.get("login", "/api/auth/login"), timeout=30,
-                   verify=False, json={"email": box.address, "password": password})
+        r = _post(B + pf.get("login", "/api/auth/login"),
+                  {"email": box.address, "password": password})
         if r.status_code != 200:
             return {"ok": False, "step": "login", "email": box.address,
                     "password": password,
@@ -494,26 +546,32 @@ class AutoRegistrar:
 
     # ---------- 直接注册模式（new-api 系）----------
     def _do_direct(self, pf: dict, box: MailChannel, username: str,
-                   password: str, log: ProbeLog) -> dict:
+                   password: str, log: ProbeLog, pool=None) -> dict:
         S = requests.Session()
         S.headers.update({**UA, "Content-Type": "application/json",
                           "Origin": self.base, "Referer": self.base + "/"})
         B = self.base
+        sticky = f"reg:{self.host}"
+
+        def _post(url, body, timeout=30):
+            if pool and pool.enabled:
+                return pool.request("POST", url, json=body, sticky_key=sticky,
+                                    timeout=timeout, headers=S.headers)
+            return S.post(url, json=body, timeout=timeout, verify=False)
 
         payload = {"username": username, "password": password}
-        r = S.post(B + pf["register"], timeout=30, verify=False, json=payload)
+        r = _post(B + pf["register"], payload)
         if r.status_code not in (200, 201):
             err = (r.text or "")
             if "email" in err.lower() or "邮箱" in err:
                 payload["email"] = box.address
-                r = S.post(B + pf["register"], timeout=30, verify=False, json=payload)
+                r = _post(B + pf["register"], payload)
             if r.status_code not in (200, 201):
                 return {"ok": False, "step": "register",
                         "error": f"{r.status_code}: {(r.text or '')[:200]}"}
         log("注册成功")
 
-        r = S.post(B + "/api/user/login", timeout=30, verify=False,
-                   json=payload)
+        r = _post(B + "/api/user/login", payload)
         if r.status_code != 200:
             return {"ok": False, "step": "login",
                     "error": f"{r.status_code}: {(r.text or '')[:200]}"}

@@ -563,6 +563,49 @@ def agent_test(body: AgentTestBody, _=Depends(auth)):
     }
 
 
+@app.get("/api/proxies/status")
+def proxy_status(_=Depends(auth)):
+    from .proxypool import get_pool
+    return get_pool(cfg).status()
+
+
+@app.post("/api/proxies/check")
+def proxy_check(_=Depends(auth)):
+    from .proxypool import get_pool
+    p = get_pool(cfg)
+    return {**p.check_all(), "items": p.status()["proxies"]}
+
+
+@app.post("/api/proxies/reload")
+def proxy_reload(_=Depends(auth)):
+    from .proxypool import get_pool
+    p = get_pool(cfg)
+    p.cfg = cfg.get("proxies") or {}
+    n = p.load(force=True)
+    return {"ok": True, "loaded": n, **p.status()}
+
+
+class ProxyTestBody(BaseModel):
+    url: str
+    timeout: int = 10
+
+
+@app.post("/api/proxies/test")
+def proxy_test(body: ProxyTestBody, _=Depends(auth)):
+    import requests as _rq
+    t0 = time.time()
+    try:
+        r = _rq.get("http://www.gstatic.com/generate_204",
+                    proxies={"http": body.url, "https": body.url},
+                    timeout=body.timeout)
+        return {"ok": r.status_code in (200, 204),
+                "status": r.status_code,
+                "ms": int((time.time() - t0) * 1000)}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}",
+                "ms": int((time.time() - t0) * 1000)}
+
+
 # ---------------- AI 管理 Agent ----------------
 _agent_tools_ready = False
 

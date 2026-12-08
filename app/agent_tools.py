@@ -462,9 +462,33 @@ def register(ctx: dict) -> None:
         pl.cfg = get_cfg()
         return {"ok": True, "result": pl.stage_reap()}
 
-    @tool("register_endpoint", "对端点自动注册建号拿 key（自动识别站点类型，无需配方）",
-          {"endpoint_id": "端点 id", "url": "直接给 URL 也行"})
-    def _register_endpoint(endpoint_id: int = 0, url: str = ""):
+    @tool("proxy_status", "代理池状态（数量/存活/列表）", {}, readonly=True)
+    def _proxy_status():
+        from .proxypool import get_pool
+        p = get_pool(get_cfg())
+        return {"ok": True, **p.status()}
+
+    @tool("proxy_check", "验活全部代理（踢掉死的）", {})
+    def _proxy_check():
+        from .proxypool import get_pool
+        p = get_pool(get_cfg())
+        p.load(force=True)
+        return {"ok": True, **p.check_all()}
+
+    @tool("proxy_reload", "重新加载代理（静态+订阅接口）", {})
+    def _proxy_reload():
+        from .proxypool import get_pool
+        p = get_pool(get_cfg())
+        p.cfg = get_cfg().get("proxies") or {}
+        n = p.load(force=True)
+        return {"ok": True, "loaded": n}
+
+    @tool("register_endpoint", "对端点自动注册建号拿 key（自动识别站点类型，无需配方；"
+                              "遇验证码自动换代理）",
+          {"endpoint_id": "端点 id", "url": "直接给 URL 也行",
+           "use_proxy": "可选，强制走/不走代理"})
+    def _register_endpoint(endpoint_id: int = 0, url: str = "",
+                           use_proxy: bool | None = None):
         from .auto_registrar import AutoRegistrar
         target = url
         if not target and endpoint_id:
@@ -476,7 +500,7 @@ def register(ctx: dict) -> None:
             return {"ok": False, "error": "要 endpoint_id 或 url"}
         logs = []
         ar = AutoRegistrar(get_cfg(), db)
-        out = ar.register(target, on_log=logs.append)
+        out = ar.register(target, on_log=logs.append, use_proxy=use_proxy)
         out = {k: v for k, v in out.items() if k != "cookies"}
         out["logs"] = logs
         return out

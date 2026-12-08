@@ -71,6 +71,7 @@ const PAGES = {
   endpoints: { title: '端点', render: renderEndpoints },
   instances: { title: '反代实例', render: renderInstances },
   register:  { title: '注册机', render: renderRegister },
+  proxies:   { title: '代理池', render: renderProxies },
   captcha:   { title: '打码槽', render: renderCaptcha },
   targets:   { title: '目标库', render: renderTargets },
   logs:      { title: '日志', render: renderLogs },
@@ -1609,6 +1610,174 @@ async function regRun(id) {
     document.getElementById('rrClose').onclick = close;
     toast(r.ok ? '注册成功' : '注册失败', r.ok ? 'ok' : 'err');
   } catch (e) { toast('失败: ' + e.message, 'err'); }
+}
+
+// ---------------- 代理池 ----------------
+async function renderProxies(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let st, c;
+  try {
+    [st, c] = await Promise.all([
+      API.get('/api/proxies/status'),
+      API.get('/api/config'),
+    ]);
+  } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+  const px = c.proxies || {};
+
+  root.innerHTML = `
+  <div class="grid grid-4" style="margin-bottom:16px">
+    <div class="metric ${st.enabled ? '' : 'accent'}">
+      <div class="metric-label">状态</div>
+      <div class="metric-value" style="font-size:22px">${st.enabled ? '开启' : '关闭'}</div></div>
+    <div class="metric"><div class="metric-label">总数</div>
+      <div class="metric-value">${st.total || 0}</div></div>
+    <div class="metric"><div class="metric-label">存活</div>
+      <div class="metric-value" style="color:var(--ok)">${st.alive || 0}</div></div>
+    <div class="metric"><div class="metric-label">策略</div>
+      <div class="metric-value" style="font-size:20px">${esc(st.strategy || '')}</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div><h3 class="card-title">代理池配置</h3>
+      <p class="card-desc">注册遇验证码/风控自动换代理重试。来源：静态列表 + 订阅接口。</p></div>
+      <div class="row">
+        <button class="btn btn-sm" id="pxCheck">验活全部</button>
+        <button class="btn btn-sm" id="pxReload">重新加载</button>
+      </div>
+    </div>
+
+    <div class="grid grid-2">
+      <div class="field">
+        <label>总开关</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="pxEnabled" ${st.enabled ? 'checked' : ''}> 启用代理池
+        </label>
+      </div>
+      <div class="field"><label>轮换策略</label>
+        <select id="pxStrategy">
+          ${['round_robin', 'random', 'sticky'].map(s =>
+            `<option value="${s}" ${st.strategy === s ? 'selected' : ''}>${s}${s === 'sticky' ? '（同任务粘同 IP）' : ''}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field"><label>验活超时(秒)</label>
+        <input type="number" id="pxTimeout" value="${px.timeout || 8}"></div>
+      <div class="field"><label>代理全挂允许直连</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="pxDirect" ${px.allow_direct !== false ? 'checked' : ''}> 允许
+        </label>
+      </div>
+      <div class="field"><label>注册走代理</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="pxReg" ${(px.register || {}).use_proxy !== false ? 'checked' : ''}> 走
+        </label>
+      </div>
+      <div class="field"><label>遇验证码换代理重试</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="pxCaptcha" ${(px.register || {}).retry_on_captcha !== false ? 'checked' : ''}> 开启
+        </label>
+      </div>
+      <div class="field"><label>探活走代理</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="pxProbe" ${(px.probe || {}).use_proxy ? 'checked' : ''}> 走（量大默认关）
+        </label>
+      </div>
+      <div class="field"><label>网关调上游走代理</label>
+        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
+          <input type="checkbox" id="pxGw" ${(px.gateway || {}).use_proxy ? 'checked' : ''}> 走
+        </label>
+      </div>
+    </div>
+
+    <div class="field" style="margin-top:8px">
+      <label>静态代理列表（一行一个）</label>
+      <textarea id="pxList" placeholder="http://user:pass@1.2.3.4:8080&#10;socks5://5.6.7.8:1080"
+        style="min-height:90px">${esc(((px.static || {}).list || []).join('\n'))}</textarea>
+    </div>
+
+    <div class="field">
+      <label>订阅接口（一行一个 URL，返回一行一个代理）</label>
+      <textarea id="pxApi" placeholder="https://your-proxy-api/get?num=50"
+        style="min-height:60px">${esc((px.api || []).map(a => a.url || a).join('\n'))}</textarea>
+    </div>
+
+    <div class="row">
+      <button class="btn btn-primary btn-sm" id="pxSave">保存配置</button>
+      <span id="pxMsg" class="hint"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h3 class="card-title">代理列表</h3>
+      <span class="hint">${(st.proxies || []).length} / ${st.total}</span>
+    </div>
+    <div class="table-wrap" style="max-height:380px">
+    <table><thead><tr><th>代理</th><th>健康分</th><th>连败</th><th>状态</th><th>最近成功</th><th>操作</th></tr></thead><tbody>
+    ${(st.proxies || []).length ? st.proxies.map(p => `<tr>
+      <td class="mono" style="font-size:12px">${esc(p.url)}</td>
+      <td class="mono">${p.score}</td>
+      <td class="mono">${p.fail}</td>
+      <td>${badge(p.alive ? '活' : '死', p.alive ? 'badge-ok' : 'badge-err')}</td>
+      <td class="mono" style="font-size:12px">${esc(p.last_ok || '–')}</td>
+      <td><button class="btn btn-sm" onclick="pxTest('${esc(p.url)}')">测</button></td>
+    </tr>`).join('') : `<tr><td colspan="6"><div class="empty">
+      <div class="empty-title">池子是空的</div>
+      <div>填静态列表或订阅接口，保存后点「重新加载」</div></div></td></tr>`}
+    </tbody></table></div>
+  </div>`;
+
+  document.getElementById('pxSave').onclick = async () => {
+    const list = document.getElementById('pxList').value.split('\n')
+      .map(x => x.trim()).filter(Boolean);
+    const apis = document.getElementById('pxApi').value.split('\n')
+      .map(x => x.trim()).filter(Boolean).map(u => ({ url: u }));
+    try {
+      await API.post('/api/config', { patch: {
+        'proxies.enabled': document.getElementById('pxEnabled').checked,
+        'proxies.strategy': document.getElementById('pxStrategy').value,
+        'proxies.timeout': parseInt(document.getElementById('pxTimeout').value, 10) || 8,
+        'proxies.allow_direct': document.getElementById('pxDirect').checked,
+        'proxies.register.use_proxy': document.getElementById('pxReg').checked,
+        'proxies.register.retry_on_captcha': document.getElementById('pxCaptcha').checked,
+        'proxies.probe.use_proxy': document.getElementById('pxProbe').checked,
+        'proxies.gateway.use_proxy': document.getElementById('pxGw').checked,
+        'proxies.static.list': list,
+        'proxies.api': apis,
+      }});
+      document.getElementById('pxMsg').innerHTML = badge('已保存', 'badge-ok');
+      toast('代理配置已保存', 'ok');
+      // 重新加载
+      API.post('/api/proxies/reload').then(() => renderProxies(root));
+    } catch (e) { document.getElementById('pxMsg').innerHTML = badge(e.message, 'badge-err'); }
+  };
+
+  document.getElementById('pxCheck').onclick = async () => {
+    toast('验活中…');
+    try {
+      const r = await API.post('/api/proxies/check');
+      toast(`存活 ${r.ok}/${r.total}`, 'ok');
+      renderProxies(root);
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  document.getElementById('pxReload').onclick = async () => {
+    try {
+      const r = await API.post('/api/proxies/reload');
+      toast(`已加载 ${r.loaded} 个代理`, 'ok');
+      renderProxies(root);
+    } catch (e) { toast(e.message, 'err'); }
+  };
+}
+
+async function pxTest(url) {
+  toast('测试中…');
+  try {
+    const r = await API.post('/api/proxies/test', { url, timeout: 10 });
+    toast(r.ok ? `通 · ${r.ms}ms` : `不通: ${r.error || r.status}`, r.ok ? 'ok' : 'err');
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 // ---------------- 打码槽 ----------------
