@@ -155,6 +155,11 @@ def collect_mcp(cfg: dict, queries: list[str], page_size: int = 100,
     total_new = 0
     for q in queries:
         got = 0
+        # MCP 按次计费：一次最多 1 万条，只查第 1 页（翻页 = 再花一次额度）
+        page_size = min(int(cfg.get("collectors", {}).get("fofa_mcp", {})
+                            .get("page_size", 10000) or 10000), 10000)
+        max_pages = int(cfg.get("collectors", {}).get("fofa_mcp", {})
+                        .get("max_pages", 1) or 1)
         for page in range(1, max_pages + 1):
             try:
                 d = m.search(q, fields=fields, page=page, size=page_size)

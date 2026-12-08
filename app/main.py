@@ -606,6 +606,74 @@ def proxy_test(body: ProxyTestBody, _=Depends(auth)):
                 "ms": int((time.time() - t0) * 1000)}
 
 
+# ---------------- Goal 模式 ----------------
+@app.get("/api/goals")
+def goals_list(_=Depends(auth)):
+    from . import goal as goalmod
+    return {"items": goalmod.list_goals()}
+
+
+class GoalCreate(BaseModel):
+    desc: str
+    budget_steps: int = 40
+    budget_minutes: int = 30
+
+
+@app.post("/api/goals")
+def goal_create(body: GoalCreate, _=Depends(auth)):
+    from . import goal as goalmod
+    g = goalmod.new_goal(body.desc, body.budget_steps, body.budget_minutes)
+    # 后台跑起来
+    _ensure_agent_tools()
+    from . import agent as ag
+
+    def runner():
+        goalmod.run_goal(cfg, g, lambda c, s, m: ag.run_turn(c, s, m))
+
+    threading.Thread(target=runner, daemon=True).start()
+    return {"ok": True, "goal": {"id": g["id"], "desc": g["desc"],
+                                 "state": g["state"]}}
+
+
+@app.get("/api/goals/{gid}")
+def goal_get(gid: str, _=Depends(auth)):
+    from . import goal as goalmod
+    g = goalmod.load(gid)
+    if not g:
+        raise HTTPException(404, "not found")
+    return g
+
+
+@app.post("/api/goals/{gid}/stop")
+def goal_stop(gid: str, _=Depends(auth)):
+    from . import goal as goalmod
+    g = goalmod.load(gid)
+    if not g:
+        raise HTTPException(404, "not found")
+    return {"ok": True, **goalmod.stop(g)}
+
+
+@app.post("/api/goals/{gid}/resume")
+def goal_resume(gid: str, _=Depends(auth)):
+    from . import goal as goalmod
+    g = goalmod.load(gid)
+    if not g:
+        raise HTTPException(404, "not found")
+    if goalmod.is_running(gid):
+        return {"ok": False, "error": "已在运行"}
+    g["state"] = "running"
+    g["budget"]["started_at"] = time.time()
+    goalmod.save(g)
+    _ensure_agent_tools()
+    from . import agent as ag
+
+    def runner():
+        goalmod.run_goal(cfg, g, lambda c, s, m: ag.run_turn(c, s, m))
+
+    threading.Thread(target=runner, daemon=True).start()
+    return {"ok": True, "id": gid}
+
+
 # ---------------- AI 管理 Agent ----------------
 _agent_tools_ready = False
 
@@ -614,7 +682,7 @@ def _ensure_agent_tools():
     global _agent_tools_ready
     if _agent_tools_ready:
         return
-    from . import agent_tools
+    from . import agent_tools, goal as goalmod
     agent_tools.register({
         "db": db,
         "get_cfg": lambda: cfg,
@@ -622,6 +690,11 @@ def _ensure_agent_tools():
         "root": ROOT,
         "pipeline": pipeline,
         "reload_cfg": _reload_cfg,
+    })
+    goalmod.goal_tools({
+        "get_cfg": lambda: cfg,
+        "db": db,
+        "root": ROOT,
     })
     _agent_tools_ready = True
 

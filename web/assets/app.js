@@ -65,6 +65,7 @@ function badge(text, kind) {
 const PAGES = {
   dashboard: { title: '仪表盘', render: renderDashboard },
   agent:     { title: 'AI 管理', render: renderAgent },
+  goals:     { title: '目标', render: renderGoals },
   collect:   { title: '采集', render: renderCollect },
   rules:     { title: '指纹规则', render: renderRules },
   kb:        { title: '知识库', render: renderKb },
@@ -627,6 +628,140 @@ async function agOpenConfig() {
       toast('模型设置已保存', 'ok');
     } catch (e) { document.getElementById('acMsg').innerHTML = badge(e.message, 'badge-err'); }
   };
+}
+
+// ---------------- Goal 目标模式 ----------------
+let goalPoll = null;
+
+async function renderGoals(root) {
+  root.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let items;
+  try { items = (await API.get('/api/goals')).items; } catch (e) {
+    root.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return;
+  }
+
+  root.innerHTML = `
+  <div class="card" style="margin-bottom:16px">
+    <div class="card-head">
+      <div><h3 class="card-title">🎯 目标模式</h3>
+      <p class="card-desc">下一个长期目标，AI 自主拆解成意图逐个执行，直到完成或预算耗尽。QQ 里发 /goal 也能启动。</p></div>
+    </div>
+    <div class="row" style="align-items:flex-end">
+      <div class="field" style="flex:1;margin-bottom:0"><label>目标描述</label>
+        <input type="text" id="goDesc" placeholder="例如：注册 10 个可用的免费 LLM 渠道并全部入池"></div>
+      <div class="field" style="width:110px"><label>步数</label>
+        <input type="number" id="goSteps" value="40"></div>
+      <div class="field" style="width:110px"><label>分钟</label>
+        <input type="number" id="goMinutes" value="30"></div>
+      <button class="btn btn-primary" id="goStart">启动</button>
+    </div>
+  </div>
+
+  <div id="goalList">
+    ${items.length ? items.map(g => goalCard(g)).join('') :
+      `<div class="card"><div class="empty"><div class="empty-title">还没有目标</div>
+      <div>上面输入目标描述启动第一个</div></div></div>`}
+  </div>`;
+
+  document.getElementById('goStart').onclick = async () => {
+    const desc = document.getElementById('goDesc').value.trim();
+    if (!desc) { toast('先填目标描述', 'err'); return; }
+    try {
+      await API.post('/api/goals', {
+        desc,
+        budget_steps: parseInt(document.getElementById('goSteps').value, 10) || 40,
+        budget_minutes: parseInt(document.getElementById('goMinutes').value, 10) || 30,
+      });
+      toast('目标已启动，AI 开始自主执行', 'ok');
+      renderGoals(root);
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  // 30s 轮询刷新运行中的
+  if (goalPoll) clearInterval(goalPoll);
+  goalPoll = setInterval(async () => {
+    if (currentPage !== 'goals') { clearInterval(goalPoll); return; }
+    try {
+      const d = await API.get('/api/goals');
+      const el = document.getElementById('goalList');
+      if (el) el.innerHTML = d.items.length
+        ? d.items.map(g => goalCard(g)).join('')
+        : '<div class="card"><div class="empty">无目标</div></div>';
+    } catch (e) { /* ignore */ }
+  }, 5000);
+}
+
+function goalCard(g) {
+  const stColor = g.state === 'done' ? 'badge-ok' :
+                  (g.state === 'running' ? 'badge-accent' :
+                   (g.state === 'failed' ? 'badge-err' : 'badge-warn'));
+  return `<div class="card" style="margin-bottom:12px">
+    <div class="card-head">
+      <div><h3 class="card-title" style="font-size:15px">${esc(g.desc)}</h3>
+        <p class="hint">${esc(g.id)} · 更新于 ${esc(g.updated || '')}</p></div>
+      <div class="row">
+        ${badge(g.state, stColor)}
+        ${badge(g.intents, '')}
+        ${g.state === 'running' || g.state === 'waiting'
+          ? `<button class="btn btn-sm" onclick="goalAct('${esc(g.id)}','stop')">停止</button>
+             <button class="btn btn-sm btn-primary" onclick="goalAct('${esc(g.id)}','resume')">继续</button>`
+          : `<button class="btn btn-sm" onclick="goalAct('${esc(g.id)}','resume')">重跑</button>
+             <button class="btn btn-sm btn-ghost" onclick="goalDetail('${esc(g.id)}')">详情</button>`}
+      </div>
+    </div>
+  </div>`;
+}
+
+async function goalAct(id, act) {
+  try {
+    const r = await API.post(`/api/goals/${id}/${act}`);
+    toast(r.ok ? '已' + (act === 'stop' ? '停止' : '启动') : (r.error || '失败'),
+          r.ok ? 'ok' : 'err');
+    renderGoals(document.getElementById('content'));
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function goalDetail(id) {
+  try {
+    const g = await API.get('/api/goals/' + id);
+    const mask = document.createElement('div');
+    mask.className = 'drawer-mask';
+    const drawer = document.createElement('div');
+    drawer.className = 'drawer';
+    drawer.style.width = 'min(720px, 96vw)';
+    const close = () => { mask.remove(); drawer.remove(); };
+    mask.onclick = close;
+    drawer.innerHTML = `
+      <div class="card-head"><h3 class="card-title">${esc(g.desc)}</h3>
+        <button class="btn btn-sm btn-ghost" id="gdClose">✕</button></div>
+      <div class="row" style="margin-bottom:12px">
+        ${badge(g.state)} ${badge(`${g.budget.used_steps}/${g.budget.steps} 步`)}
+        ${badge(new Date(Math.max(0, (g.budget.minutes*60 - (Date.now()/1000 - g.budget.started_at)))*1000)
+          .toISOString().slice(11,19) + ' 剩余')}
+      </div>
+      <h4 class="card-title" style="font-size:14px">意图</h4>
+      <div class="table-wrap"><table><thead><tr><th>#</th><th>描述</th><th>状态</th><th>结果</th></tr></thead><tbody>
+      ${(g.intents || []).map(i => `<tr>
+        <td class="mono">${i.id}</td><td>${esc(i.desc)}</td>
+        <td>${badge(i.state, i.state === 'done' ? 'badge-ok' : (i.state === 'failed' ? 'badge-err' : ''))}</td>
+        <td style="font-size:12px;color:var(--ink-soft)">${esc(i.result || '–')}</td></tr>`).join('')}
+      </tbody></table></div>
+      <h4 class="card-title" style="font-size:14px;margin-top:14px">事实</h4>
+      <div style="font-size:13px;color:var(--ink-soft)">
+        ${(g.facts || []).map(f => `<div>· ${esc(f.text)}</div>`).join('') || '（无）'}</div>
+      ${g.result ? `<h4 class="card-title" style="font-size:14px;margin-top:14px">结论</h4>
+        <div class="card" style="background:var(--bg-sunken)">${esc(g.result)}</div>` : ''}
+      <h4 class="card-title" style="font-size:14px;margin-top:14px">执行历史（最近 10 步）</h4>
+      <div class="log" style="max-height:260px">
+      ${(g.history || []).slice(-10).map(h => `<div class="log-line">
+        <span class="log-time">${esc(h.ts)}</span>
+        <span class="log-lv info">${esc((h.tools || []).join(','))}</span>
+        <span class="log-msg">${esc((h.reply || '').slice(0, 120))}</span></div>`).join('')}
+      </div>`;
+    document.body.appendChild(mask);
+    document.body.appendChild(drawer);
+    document.getElementById('gdClose').onclick = close;
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 // ---------------- 采集 ----------------
@@ -1909,139 +2044,311 @@ async function renderSettings(root) {
   }
   const sc = cfg.schedule || {};
   const pr = cfg.probe || {};
-  const ui = cfg.ui || {};
+  const vf = cfg.verify || {};
+  const ar = cfg.auto_register || {};
+  const gw = cfg.gateway || {};
+  const gs = (gw.sched || {});
+  const rt = cfg.runtime || {};
+  const np = cfg.notify_policy || {};
+  const px = cfg.proxies || {};
+  const ag = cfg.agent || {};
+  const fm = cfg.fofa_mcp || {};
+  const cq = cfg.captcha || {};
+
+  const ck = (id, on) => `<label style="font-weight:400;display:flex;gap:8px;align-items:center">
+    <input type="checkbox" id="${id}" ${on ? 'checked' : ''}> 开启</label>`;
+  const num = (id, v, hint) => `<input type="number" id="${id}" value="${v}">` +
+    (hint ? `<p class="hint">${hint}</p>` : '');
+  const txt = (id, v, ph) => `<input type="text" id="${id}" value="${esc(v ?? '')}" placeholder="${ph || ''}">`;
 
   root.innerHTML = `
-  <div class="grid grid-2">
-    <div class="card">
-      <div class="card-head"><h3 class="card-title">调度</h3></div>
-      <div class="field">
-        <label>启用每日定时</label>
-        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
-          <input type="checkbox" id="schEnabled" ${sc.enabled ? 'checked' : ''}> 开启
-        </label>
-      </div>
-      <div class="field"><label>Cron 表达式</label>
-        <input type="text" id="schCron" value="${esc(sc.cron || '0 0 * * *')}"></div>
-      <div class="field"><label>时区</label>
-        <input type="text" id="schTz" value="${esc(sc.timezone || 'Asia/Shanghai')}"></div>
-      <p class="hint">当前下次运行：<b>${esc(sch.next_run ? fmtTime(sch.next_run) : '未调度')}</b></p>
-      <button class="btn btn-primary btn-sm" id="btnSaveSch" style="margin-top:10px">保存调度</button>
-    </div>
-
-    <div class="card">
-      <div class="card-head"><h3 class="card-title">探活参数</h3></div>
-      <div class="grid grid-2">
-        <div class="field"><label>并发数</label>
-          <input type="number" id="prConc" value="${pr.concurrency || 24}"></div>
-        <div class="field"><label>超时(秒)</label>
-          <input type="number" id="prTimeout" value="${pr.timeout || 12}"></div>
-      </div>
-      <div class="field">
-        <label>跟随重定向</label>
-        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
-          <input type="checkbox" id="prRedir" ${pr.follow_redirects ? 'checked' : ''}> 开启
-        </label>
-      </div>
-      <div class="field">
-        <label>校验 TLS 证书</label>
-        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
-          <input type="checkbox" id="prTls" ${pr.verify_tls ? 'checked' : ''}> 开启（自签站会失败）
-        </label>
-      </div>
-      <button class="btn btn-primary btn-sm" id="btnSaveProbe" style="margin-top:6px">保存探活参数</button>
+  <div class="card" style="margin-bottom:16px">
+    <div class="card-head">
+      <div><h3 class="card-title">平台设置（全部可改）</h3>
+      <p class="card-desc">12 个配置块 · 保存即时热重载 · 鼠标悬停看说明</p></div>
+      <span class="badge badge-accent">${Object.keys(cfg).filter(k => !k.startsWith('_')).length} 个配置块</span>
     </div>
   </div>
 
-  <div class="card" style="margin-top:16px">
-    <div class="card-head"><h3 class="card-title">通知</h3>
-      <button class="btn btn-sm" id="btnTestNotify">发测试消息</button></div>
-    <p class="card-desc">QQ 官方机器人。当前目标：
-      ${((cfg.qqbot && cfg.qqbot.targets) || []).map(t =>
-        badge(`${t.label || ''} (${t.kind})`, 'badge-accent')).join(' ') || '未配置'}</p>
-    <div class="grid grid-2" style="margin-top:12px">
-      <div class="field"><label>日报</label>
-        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
-          <input type="checkbox" id="npDaily" ${(cfg.notify_policy || {}).daily_report ? 'checked' : ''}> 每日推送</label></div>
-      <div class="field"><label>新端点</label>
-        <label style="font-weight:400;display:flex;gap:8px;align-items:center">
-          <input type="checkbox" id="npNew" ${(cfg.notify_policy || {}).new_endpoints ? 'checked' : ''}> 发现即推</label></div>
+  <div class="grid grid-2">
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">① 调度</h3></div>
+      <div class="field"><label>启用定时</label>${ck('scEnabled', sc.enabled)}</div>
+      <div class="grid grid-2">
+        <div class="field"><label>Cron</label>${txt('scCron', sc.cron, '0 0 * * *')}</div>
+        <div class="field"><label>时区</label>${txt('scTz', sc.timezone, 'Asia/Shanghai')}</div>
+      </div>
+      <p class="hint">下次运行：<b>${esc(sch.next_run ? fmtTime(sch.next_run) : '未调度')}</b></p>
+      <button class="btn btn-primary btn-sm" id="svSchedule">保存</button>
     </div>
-    <button class="btn btn-primary btn-sm" id="btnSaveNotify">保存通知策略</button>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">② 采集 · FOFA MCP</h3></div>
+      <div class="field"><label>启用 MCP 采集</label>${ck('fmEnabled', (cfg.collectors||{}).fofa_mcp?.enabled)}</div>
+      <div class="grid grid-2">
+        <div class="field"><label>单次条数</label>${num('fmSize', (cfg.collectors||{}).fofa_mcp?.page_size ?? 10000, 'MCP 按次计费，一次拉满 10000 最划算')}</div>
+        <div class="field"><label>页数</label>${num('fmPages', (cfg.collectors||{}).fofa_mcp?.max_pages ?? 1, '永远填 1，第 2 页=再花一次额度')}</div>
+      </div>
+      <div class="field"><label>MCP Token</label>
+        <input type="password" id="fmToken" value="${esc(fm.token || '')}"></div>
+      <button class="btn btn-primary btn-sm" id="svFofa">保存</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">③ 探活</h3></div>
+      <div class="grid grid-2">
+        <div class="field"><label>并发</label>${num('prConc', pr.concurrency ?? 50)}</div>
+        <div class="field"><label>超时(秒)</label>${num('prTimeout', pr.timeout ?? 10)}</div>
+      </div>
+      <div class="field"><label>跟随重定向</label>${ck('prRedir', pr.follow_redirects !== false)}</div>
+      <div class="field"><label>校验 TLS</label>${ck('prTls', !!pr.verify_tls)}<p class="hint">开了自签站会失败</p></div>
+      <button class="btn btn-primary btn-sm" id="svProbe">保存</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">④ 验证</h3></div>
+      <div class="field"><label>必须真对话通过</label>${ck('vfChat', vf.require_chat !== false)}</div>
+      <div class="field"><label>探测上下文上限</label>${ck('vfCtx', !!vf.probe_ctx ?? !!vf.probe_context)}
+        <p class="hint">二分探测 token 上限，慢但能知道真实容量</p></div>
+      <div class="field"><label>流式测试</label>${ck('vfStream', !!vf.probe_stream)}</div>
+      <button class="btn btn-primary btn-sm" id="svVerify">保存</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">⑤ 自动注册</h3></div>
+      <div class="field"><label>启用</label>${ck('arEnabled', ar.enabled !== false)}</div>
+      <div class="grid grid-2">
+        <div class="field"><label>每日上限</label>${num('arMax', ar.max_per_day ?? 5, '防风控')}</div>
+        <div class="field"><label>巡检补号上限</label>${num('arReup', ar.reup_max_per_run ?? 3)}</div>
+      </div>
+      <div class="field"><label>额度耗尽自动补号</label>${ck('arReupOn', ar.reup_on_exhausted !== false)}</div>
+      <button class="btn btn-primary btn-sm" id="svAutoReg">保存</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">⑥ 网关 · 智能调度</h3></div>
+      <div class="grid grid-2">
+        <div class="field"><label>单号小时上限</label>${num('gsHour', gs.hour_cap ?? 100000, 'tokens/小时，防单号打爆')}</div>
+        <div class="field"><label>默认预算</label>${num('gsBudget', gs.budget_default ?? 500000, '一次性额度号的总预算')}</div>
+        <div class="field"><label>预算倍数</label>${num('gsMult', gs.budget_multiplier ?? 10, '实测 quota × 此数 = 预算')}</div>
+        <div class="field"><label>402冷却(秒)</label>${num('gsCool', gs.quota_dead_cooldown ?? 600)}</div>
+      </div>
+      <button class="btn btn-primary btn-sm" id="svSched">保存</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">⑦ Agent 大脑</h3></div>
+      <div class="field"><label>Upstream</label>${txt('agUp', ag.upstream, 'https://hub.oaifree.com/v1')}</div>
+      <div class="grid grid-2">
+        <div class="field"><label>模型</label>${txt('agModel', ag.model, 'deepseek-v4.1-flash')}</div>
+        <div class="field"><label>协议</label>
+          <select id="agProto">
+            ${['openai', 'responses', 'ollama'].map(p =>
+              `<option value="${p}" ${ag.protocol === p ? 'selected' : ''}>${p}</option>`).join('')}
+          </select></div>
+      </div>
+      <div class="field"><label>API Key</label>
+        <input type="password" id="agKey" value="${esc((ag.api_key || '').length > 8 ? ag.api_key.slice(0,4)+'***'+ag.api_key.slice(-3) : ag.api_key || '')}"></div>
+      <div class="grid grid-3">
+        <div class="field"><label>max_tokens</label>${num('agMax', ag.max_tokens ?? 4096)}</div>
+        <div class="field"><label>temperature</label>${num('agTemp', ag.temperature ?? 0.1)}</div>
+        <div class="field"><label>max_steps</label>${num('agSteps', ag.max_steps ?? 10)}</div>
+      </div>
+      <button class="btn btn-primary btn-sm" id="svAgent">保存</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">⑧ QQ 通知</h3>
+        <button class="btn btn-sm" id="btnTestNotify">发测试</button></div>
+      <div class="field"><label>每日日报</label>${ck('npDaily', np.daily_report !== false)}</div>
+      <div class="field"><label>发现新端点即推</label>${ck('npNew', !!np.new_endpoints)}</div>
+      <div class="field"><label>端点失效推送</label>${ck('npDead', !!np.endpoint_dead)}<p class="hint">容易吵，默认关</p></div>
+      <div class="field"><label>整轮失败推送</label>${ck('npFail', np.run_failed !== false)}</div>
+      <div class="grid grid-2">
+        <div class="field"><label>推送最低分</label>${num('npScore', np.min_score ?? 70)}</div>
+        <div class="field"><label>单条最多列</label>${num('npItems', np.max_items_per_msg ?? 20)}</div>
+      </div>
+      <button class="btn btn-primary btn-sm" id="svNotify">保存</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">⑨ 代理池</h3></div>
+      <div class="field"><label>启用</label>${ck('pxEnabled', !!px.enabled)}</div>
+      <div class="field"><label>策略</label>
+        <select id="pxStrat">
+          ${['round_robin','random','sticky'].map(s =>
+            `<option value="${s}" ${px.strategy === s ? 'selected' : ''}>${s}</option>`).join('')}
+        </select><p class="hint">sticky = 同一注册任务粘同一 IP</p></div>
+      <div class="grid grid-2">
+        <div class="field"><label>验活超时(秒)</label>${num('pxTimeout', px.timeout ?? 8)}</div>
+        <div class="field"><label>全挂允许直连</label>${ck('pxDirect', px.allow_direct !== false)}</div>
+      </div>
+      <div class="field"><label>遇验证码换代理</label>${ck('pxCaptcha', (px.register||{}).retry_on_captcha !== false)}</div>
+      <button class="btn btn-primary btn-sm" id="svProxy">保存（详细配置在代理池页）</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">⑩ 反代实例</h3></div>
+      <div class="field"><label>新端点自动起实例</label>${ck('rtAuto', !!rt.auto_start_new)}
+        <p class="hint">已收敛到网关单端口，默认关</p></div>
+      <div class="field"><label>实例挂了自动拉活</label>${ck('rtRestart', rt.auto_restart !== false)}</div>
+      <div class="field"><label>实例上限</label>${num('rtMax', rt.max_instances ?? 0, '0 = 不起新实例')}</div>
+      <button class="btn btn-primary btn-sm" id="svRuntime">保存</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">⑪ UI</h3></div>
+      <div class="grid grid-2">
+        <div class="field"><label>监听地址</label>${txt('uiHost', cfg.ui?.host, '0.0.0.0')}</div>
+        <div class="field"><label>端口</label>${num('uiPort', cfg.ui?.port ?? 8080)}</div>
+      </div>
+      <div class="field"><label>Admin Token</label>
+        <input type="password" id="uiToken" value="${esc(cfg.ui?.admin_token || '')}"></div>
+      <p class="hint">改 token 后要记住新值，不然进不来</p>
+      <button class="btn btn-primary btn-sm" id="svUi">保存</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">⑫ 目标模式 Goal</h3></div>
+      <div class="field"><label>默认步数预算</label>${num('goSteps', (cfg.goal||{}).budget_steps ?? 40)}</div>
+      <div class="field"><label>默认时间预算(分钟)</label>${num('goMinutes', (cfg.goal||{}).budget_minutes ?? 30)}</div>
+      <p class="hint">QQ 里 /goal &lt;描述&gt; 启动，AI 自主拆解执行到完成</p>
+      <button class="btn btn-primary btn-sm" id="svGoal">保存</button>
+    </div>
   </div>
 
   <div class="card" style="margin-top:16px">
     <div class="card-head">
-      <div><h3 class="card-title">原始配置（YAML）</h3>
-      <p class="card-desc">高级编辑：直接改 config.yaml，保存后热重载。慎改结构。</p></div>
-      <button class="btn btn-sm" id="btnLoadRaw">加载</button>
+      <div><h3 class="card-title">原始 YAML（终极控制）</h3>
+      <p class="card-desc">上面没覆盖的任何字段都在这里改，保存前自动校验语法</p></div>
+      <button class="btn btn-sm" id="btnLoadRaw2">加载</button>
     </div>
-    <textarea id="rawBox" style="min-height:280px" placeholder="点「加载」读取当前 YAML"></textarea>
-    <div class="row" style="margin-top:12px">
-      <button class="btn btn-primary btn-sm" id="btnSaveRaw">保存 YAML</button>
-      <span class="hint">保存前会校验 YAML 语法</span>
+    <textarea id="rawBox2" style="min-height:260px" placeholder="点「加载」读取当前 config.yaml"></textarea>
+    <div class="row" style="margin-top:10px">
+      <button class="btn btn-primary btn-sm" id="btnSaveRaw2">保存 YAML</button>
+      <span class="hint">改错语法会被拒绝，不会写坏配置</span>
     </div>
   </div>`;
 
-  document.getElementById('btnSaveSch').onclick = async () => {
-    try {
-      await API.post('/api/config', { patch: {
-        'schedule.enabled': document.getElementById('schEnabled').checked,
-        'schedule.cron': document.getElementById('schCron').value.trim(),
-        'schedule.timezone': document.getElementById('schTz').value.trim(),
-      }});
-      toast('调度已保存', 'ok');
-      renderSettings(root);
-    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  const save = (btnId, patch, okMsg) => {
+    document.getElementById(btnId).onclick = async () => {
+      try {
+        await API.post('/api/config', { patch });
+        toast(okMsg + ' 已保存', 'ok');
+      } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+    };
   };
 
-  document.getElementById('btnSaveProbe').onclick = async () => {
-    try {
-      await API.post('/api/config', { patch: {
-        'probe.concurrency': parseInt(document.getElementById('prConc').value, 10) || 24,
-        'probe.timeout': parseInt(document.getElementById('prTimeout').value, 10) || 12,
-        'probe.follow_redirects': document.getElementById('prRedir').checked,
-        'probe.verify_tls': document.getElementById('prTls').checked,
-      }});
-      toast('探活参数已保存', 'ok');
-    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
-  };
+  save('svSchedule', {
+    'schedule.enabled': document.getElementById('scEnabled').checked,
+    'schedule.cron': document.getElementById('scCron').value.trim(),
+    'schedule.timezone': document.getElementById('scTz').value.trim(),
+  }, '调度');
 
-  document.getElementById('btnSaveNotify').onclick = async () => {
-    try {
-      await API.post('/api/config', { patch: {
-        'notify_policy.daily_report': document.getElementById('npDaily').checked,
-        'notify_policy.new_endpoints': document.getElementById('npNew').checked,
-      }});
-      toast('通知策略已保存', 'ok');
-    } catch (e) { toast('保存失败: ' + e.message, 'err'); }
-  };
+  save('svFofa', () => ({
+    'collectors.fofa_mcp.enabled': document.getElementById('fmEnabled').checked,
+    'collectors.fofa_mcp.page_size': parseInt(document.getElementById('fmSize').value, 10) || 10000,
+    'collectors.fofa_mcp.max_pages': parseInt(document.getElementById('fmPages').value, 10) || 1,
+    'fofa_mcp.token': document.getElementById('fmToken').value.trim(),
+  }), 'FOFA');
+
+  save('svProbe', {
+    'probe.concurrency': parseInt(document.getElementById('prConc').value, 10) || 50,
+    'probe.timeout': parseInt(document.getElementById('prTimeout').value, 10) || 10,
+    'probe.follow_redirects': document.getElementById('prRedir').checked,
+    'probe.verify_tls': document.getElementById('prTls').checked,
+  }, '探活');
+
+  save('svVerify', {
+    'verify.require_chat': document.getElementById('vfChat').checked,
+    'verify.probe_context': document.getElementById('vfCtx').checked,
+    'verify.probe_stream': document.getElementById('vfStream').checked,
+  }, '验证');
+
+  save('svAutoReg', {
+    'auto_register.enabled': document.getElementById('arEnabled').checked,
+    'auto_register.max_per_day': parseInt(document.getElementById('arMax').value, 10) || 5,
+    'auto_register.reup_max_per_run': parseInt(document.getElementById('arReup').value, 10) || 3,
+    'auto_register.reup_on_exhausted': document.getElementById('arReupOn').checked,
+  }, '自动注册');
+
+  save('svSched', {
+    'gateway.sched.hour_cap': parseInt(document.getElementById('gsHour').value, 10) || 100000,
+    'gateway.sched.budget_default': parseInt(document.getElementById('gsBudget').value, 10) || 500000,
+    'gateway.sched.budget_multiplier': parseInt(document.getElementById('gsMult').value, 10) || 10,
+    'gateway.sched.quota_dead_cooldown': parseInt(document.getElementById('gsCool').value, 10) || 600,
+  }, '智能调度');
+
+  save('svAgent', () => {
+    const patch = {
+      'agent.upstream': document.getElementById('agUp').value.trim(),
+      'agent.model': document.getElementById('agModel').value.trim(),
+      'agent.protocol': document.getElementById('agProto').value,
+      'agent.max_tokens': parseInt(document.getElementById('agMax').value, 10) || 4096,
+      'agent.temperature': parseFloat(document.getElementById('agTemp').value) || 0.1,
+      'agent.max_steps': parseInt(document.getElementById('agSteps').value, 10) || 10,
+    };
+    const k = document.getElementById('agKey').value;
+    if (k && k.indexOf('***') < 0) patch['agent.api_key'] = k;
+    return patch;
+  }, 'Agent');
+
+  save('svNotify', {
+    'notify_policy.daily_report': document.getElementById('npDaily').checked,
+    'notify_policy.new_endpoints': document.getElementById('npNew').checked,
+    'notify_policy.endpoint_dead': document.getElementById('npDead').checked,
+    'notify_policy.run_failed': document.getElementById('npFail').checked,
+    'notify_policy.min_score': parseInt(document.getElementById('npScore').value, 10) || 70,
+    'notify_policy.max_items_per_msg': parseInt(document.getElementById('npItems').value, 10) || 20,
+  }, '通知');
+
+  save('svProxy', {
+    'proxies.enabled': document.getElementById('pxEnabled').checked,
+    'proxies.strategy': document.getElementById('pxStrat').value,
+    'proxies.timeout': parseInt(document.getElementById('pxTimeout').value, 10) || 8,
+    'proxies.allow_direct': document.getElementById('pxDirect').checked,
+    'proxies.register.retry_on_captcha': document.getElementById('pxCaptcha').checked,
+  }, '代理池');
+
+  save('svRuntime', {
+    'runtime.auto_start_new': document.getElementById('rtAuto').checked,
+    'runtime.auto_restart': document.getElementById('rtRestart').checked,
+    'runtime.max_instances': parseInt(document.getElementById('rtMax').value, 10) || 0,
+  }, '反代实例');
+
+  save('svUi', {
+    'ui.host': document.getElementById('uiHost').value.trim() || '0.0.0.0',
+    'ui.port': parseInt(document.getElementById('uiPort').value, 10) || 8080,
+    'ui.admin_token': document.getElementById('uiToken').value,
+  }, 'UI');
+
+  save('svGoal', {
+    'goal.budget_steps': parseInt(document.getElementById('goSteps').value, 10) || 40,
+    'goal.budget_minutes': parseInt(document.getElementById('goMinutes').value, 10) || 30,
+  }, 'Goal');
 
   document.getElementById('btnTestNotify').onclick = async () => {
     try {
       const r = await API.post('/api/notify/test');
-      toast(r.ok ? '已发送' : ('发送失败: ' + (r.error || '')), r.ok ? 'ok' : 'err');
+      toast(r.ok ? '已发送' : '失败: ' + (r.error || ''), r.ok ? 'ok' : 'err');
     } catch (e) { toast('失败: ' + e.message, 'err'); }
   };
 
-  document.getElementById('btnLoadRaw').onclick = async () => {
+  document.getElementById('btnLoadRaw2').onclick = async () => {
     try {
       const r = await API.get('/api/config/raw');
-      document.getElementById('rawBox').value = r.yaml;
+      document.getElementById('rawBox2').value = r.yaml;
       toast('已加载', 'ok');
     } catch (e) { toast('加载失败: ' + e.message, 'err'); }
   };
 
-  document.getElementById('btnSaveRaw').onclick = async () => {
-    const yaml = document.getElementById('rawBox').value;
+  document.getElementById('btnSaveRaw2').onclick = async () => {
     try {
-      await API.post('/api/config/raw', { yaml });
+      await API.post('/api/config/raw', { yaml: document.getElementById('rawBox2').value });
       toast('配置已保存并重载', 'ok');
-      renderSettings(root);
     } catch (e) { toast('保存失败: ' + e.message, 'err'); }
   };
 }
-
 // ---------------- 运行状态轮询 ----------------
 let runTimer = null;
 

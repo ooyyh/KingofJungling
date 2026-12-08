@@ -260,6 +260,34 @@ def quick_status(db) -> str:
 
 
 # ============================================================
+# Goal 辅助（QQ 桥用的薄封装）
+# ============================================================
+def goal_new(desc: str, steps: int, minutes: int) -> dict:
+    from .goal import new_goal
+    return new_goal(desc, steps, minutes)
+
+
+def goal_list_all() -> list[dict]:
+    from .goal import list_goals
+    return list_goals()
+
+
+def goal_current() -> dict | None:
+    from .goal import list_goals, load
+    for s in list_goals():
+        if s.get("state") in ("planning", "running", "waiting"):
+            return load(s["id"])
+    return None
+
+
+def goal_summary(g: dict | None) -> str:
+    if not g:
+        return "没有正在运行的目标。用 /goal <描述> 创建。"
+    from .goal import status_summary
+    return status_summary(g)
+
+
+# ============================================================
 # 桥接主类
 # ============================================================
 class QQAgentBridge:
@@ -276,6 +304,21 @@ class QQAgentBridge:
         self._queue: dict[str, bool] = {}   # openid -> busy
         self._qlock = threading.Lock()
         self._ws = None
+
+    # ---------- Goal 执行 ----------
+    def _run_goal(self, openid: str, g: dict) -> None:
+        """后台跑 goal，完成/预算耗尽后推 QQ。"""
+        from . import goal as goalmod
+        from . import agent as ag
+
+        def on_done(gd: dict):
+            summary = goalmod.status_summary(gd)
+            self.sender.send(openid,
+                             f"🎯 目标结束\n\n{summary}")
+
+        goalmod.run_goal(self.cfg, g,
+                         lambda c, s, m: ag.run_turn(c, s, m),
+                         on_done=on_done)
 
     # ---------- 消息处理 ----------
     def on_message(self, openid: str, content: str, msg_id: str) -> None:
@@ -298,6 +341,44 @@ class QQAgentBridge:
         if low in ("/status", "状态", "/help", "/帮助"):
             db = _get_db()
             self.sender.send(openid, quick_status(db) + "\n\n直接说话即可操控平台。/reset 开新会话。", msg_id)
+            return
+
+        # ---- Goal 模式 ----
+        if content.startswith("/goal "):
+            desc = content[6:].strip()
+            if not desc:
+                self.sender.send(openid, "用法: /goal <目标描述>", msg_id)
+                return
+            gc = (cfg.get("goal") or {})
+            g = goal_new(desc, int(gc.get("budget_steps", 40)),
+                         int(gc.get("budget_minutes", 30)))
+            self.sender.send(openid,
+                             f"🎯 目标已创建: {desc}\n预算 {g['budget']['steps']} 步 / "
+                             f"{g['budget']['minutes']} 分钟\n开始自主执行…",
+                             msg_id)
+            threading.Thread(target=self._run_goal, args=(openid, g),
+                             daemon=True).start()
+            return
+        if low in ("/goals", "/目标列表"):
+            items = goal_list_all()
+            txt = "\n".join(
+                f"{'▶' if i['state'] == 'running' else '✓' if i['state'] == 'done' else '·'}"
+                f" {i['desc']} [{i['intents']}] {i['state']}"
+                for i in items[:10]) or "（无目标）"
+            self.sender.send(openid, "🎯 目标列表:\n" + txt, msg_id)
+            return
+        if low in ("/goalstatus", "/进度"):
+            g = goal_current()
+            self.sender.send(openid, goal_summary(g), msg_id)
+            return
+        if low in ("/stop", "/停止"):
+            g = goal_current()
+            if g:
+                from app.goal import stop as goal_stop_fn
+                goal_stop_fn(g)
+                self.sender.send(openid, f"⏹ 已停止: {g['desc'][:40]}", msg_id)
+            else:
+                self.sender.send(openid, "没有正在运行的目标", msg_id)
             return
 
         # 并发控制：同一用户串行

@@ -75,8 +75,8 @@ fofa_mcp:
 collectors:
   fofa_mcp:
     enabled: true
-    page_size: 100
-    max_pages: 2                # 翻页免费，2 页 = 最多 200 条/查询
+    page_size: 10000            # 单次拉满（MCP 按次计费，一次最多 1 万条）
+    max_pages: 1                # 永远只查 1 页——第 2 页 = 再花 1 次额度，亏本
     queries:
       # --- 自动注册目标（核心诉求：邮箱码注册送额度）---
       - 'body="/api/auth/register/code" && status_code="200"'
@@ -160,6 +160,12 @@ qq_agent:
   max_concurrent: 2
   # QQ 里发这些 = 快捷命令
   # /status 状态   /reset 开新会话   其他文本直接进 Agent
+
+# ===== Goal 目标模式（QQ 里 /goal 描述 即启动自主执行）=====
+goal:
+  enabled: true
+  budget_steps: 40            # 默认步数预算
+  budget_minutes: 30          # 默认时间预算（分钟）
 
 # ===== AI 管理 Agent =====
 agent:
