@@ -42,7 +42,21 @@ class Pipeline:
                 seen.add(u)
                 out.append(it)
 
-        # FOFA
+        # FOFA MCP（优先，独立额度 + 翻页免费）
+        fmc = c.get("fofa_mcp") or {}
+        if fmc.get("enabled") and fmc.get("queries"):
+            mcfg = (self.cfg.get("fofa_mcp") or {})
+            if mcfg.get("token"):
+                from .mcp_collector import collect_mcp
+                add(collect_mcp(
+                    self.cfg, fmc["queries"],
+                    page_size=int(fmc.get("page_size", 100)),
+                    max_pages=int(fmc.get("max_pages", 1)),
+                    on_log=lambda m, lv="info": self.log(m, lv, stage)))
+            else:
+                self.log("FOFA MCP 未配置 token，跳过", "warn", stage)
+
+        # FOFA 直连
         fc = c.get("fofa") or {}
         if fc.get("enabled") and fc.get("queries"):
             col = collectors.FofaCollector(self.cfg.get("fofa") or {})

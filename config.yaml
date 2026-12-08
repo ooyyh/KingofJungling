@@ -40,26 +40,41 @@ fofa:
   page_size: 100
   max_pages: 1
 
+# ===== FOFA MCP（独立 500次/天，翻页免费，优先用这个）=====
+fofa_mcp:
+  url: "https://fofa.as3.cc.cd/mcp"
+  mcp_key: "mcp_7d48889359a8331b5d09b44a8204e2e1"
+  token: "fofa_mcp_ea8t9xa5qaxevtk8wsk627093mjrl430"
+  fields: [host, ip, port, protocol, title, server, country_name, domain]
+
 collectors:
-  fofa:
+  fofa_mcp:
     enabled: true
-    # 三类目标：① 无鉴权端点 ② 本地部署 ③ 注册送额度平台（用户核心诉求）
+    page_size: 100
+    max_pages: 2                # 翻页免费，2 页 = 最多 200 条/查询
     queries:
-      # --- 注册送额度平台（register_flow 优先）---
+      # --- 注册送额度平台（核心诉求）---
       - 'body="free trial" && body="api key" && status_code="200"'
-      - 'body="sign up" && body="free credits"'
-      - 'body="get started free" && body="api key"'
-      - 'body="openrouter" || body="siliconflow" || body="aihubmix"'
+      - 'body="sign up" && body="free credits" && status_code="200"'
       - 'body="302.ai" || body="api2d" || body="ohmygpt" || body="burn.hair"'
+      - 'body="openrouter" || body="siliconflow" || body="aihubmix"'
       # --- 无鉴权端点 ---
       - 'body="Ollama is running" && status_code="200"'
       - 'body="/api/tags" && body="/api/generate" && status_code="200"'
       - 'body="OmniRoute" && body="AI Gateway"'
-      - 'body="/v1/chat/completions" && status_code="200"'
-      # --- 自建面板（可注册）---
-      - 'body="open-webui" && status_code="200"'
+      # --- 自建面板 ---
       - 'body="one-api" || body="new-api"'
+      - 'body="dify" || body="fastgpt"'
+  fofa:
+    enabled: false              # MCP 够用就关直连省额度
+    queries:
+      - 'body="Ollama is running" && status_code="200"'
+      - 'body="/api/tags" && body="/api/generate" && status_code="200"'
+      - 'body="OmniRoute" && body="AI Gateway"'
+      - 'body="/v1/chat/completions" && status_code="200"'
+      - 'body="open-webui" && status_code="200"'
       - 'body="lobe-chat" || body="librechat"'
+      - 'body="one-api" || body="new-api"'
       - 'body="dify" || body="fastgpt"'
   github:
     enabled: false
